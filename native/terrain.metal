@@ -103,10 +103,17 @@ inline Surface unpack(Vertex entry) {
 
 constant bool solidCaster [[function_constant(9)]];
 
-inline bool visible(Batch batch, constant View &view) {
+inline bool visible(Batch batch, constant View &view, Landscape::Part part) {
     float4x4 rows = transpose(view.clip);
     float3 low = float3(batch.origin) + float3(batch.low) * (1.f / 32.f);
     float3 high = float3(batch.origin) + float3(batch.high) * (1.f / 32.f);
+    float3 gap = max(max(low - view.eyeTime.xyz, view.eyeTime.xyz - high), 0.f);
+    float distance2 = dot(gap, gap);
+    if (part != Landscape::all) {
+        bool byMotion = part == Landscape::stationary || part == Landscape::animated;
+        bool foreground = distance2 <= Landscape::windRange * Landscape::windRange && (!byMotion || batch.movement > 0.f);
+        if (foreground != (part == Landscape::foreground || part == Landscape::animated)) return false;
+    }
     uint face = batch.facing;
     if (solidCaster && face < 6 && !batch.movement) {
         float facing = rows[2][face % 3];
@@ -114,10 +121,8 @@ inline bool visible(Batch batch, constant View &view) {
     } else if (face < 6 && any(rows[3].xyz != 0.f)) {
         uint axis = face % 3;
         float camera = view.eyeTime[axis];
-        if (face < 3 ? camera < low[axis] : camera > high[axis]) {
-            float3 delta = max(max(low - view.eyeTime.xyz, view.eyeTime.xyz - high), 0.f);
-            if (dot(delta, delta) >= batch.movement * batch.movement) return false;
-        }
+        if ((face < 3 ? camera < low[axis] : camera > high[axis]) && distance2 >= batch.movement * batch.movement)
+            return false;
     }
     float4 planes[] = {rows[3] + rows[0], rows[3] - rows[0], rows[3] + rows[1],
                        rows[3] - rows[1], rows[2], rows[3] - rows[2]};
@@ -137,25 +142,17 @@ inline float3 anchored(float3 origin, constant int3 &anchor) {
     return float3(int3(origin) - anchor);
 }
 
-constant bool useVisibility [[function_constant(4)]];
+constant bool mainTerrain [[function_constant(4)]];
 
 [[object]] void dispatchTerrain(object_data Batch &draw [[payload]], mesh_grid_properties grid,
                                 uint index [[threadgroup_position_in_grid]], constant View &view [[buffer(0)]],
-                                constant uint *visibility [[buffer(2), function_constant(useVisibility)]],
-                                constant float &range [[buffer(3), function_constant(useVisibility)]],
+                                constant Landscape::Part &selection [[buffer(2), function_constant(mainTerrain)]],
                                 device const RasterReference *references [[buffer(1)]],
                                 constant int3 &anchor [[buffer(4)]]) {
     Batch batch = *references[index].batch;
     batch.origin = anchored(batch.origin, anchor);
-    if (useVisibility) {
-        uint3 section = uint3(int3(floor(float3(batch.origin) / 16.f + 0.5f)));
-        uint bits = visibility[(section.x & 63u) + (section.z & 63u) * 64u];
-        if (!(bits & (1u << (section.y & 31u))) && view.eyeTime.y - (batch.origin.y + 8.f) < range) {
-            grid.set_threadgroups_per_grid(uint3(0, 1, 1));
-            return;
-        }
-    }
-    uint count = visible(batch, view) ? (batch.span.y + 31) / 32 : 0;
+    auto part = mainTerrain ? selection : Landscape::all;
+    uint count = visible(batch, view, part) ? (batch.span.y + 31) / 32 : 0;
     if (count) draw = batch;
     grid.set_threadgroups_per_grid(uint3(count, 1, 1));
 }
@@ -274,8 +271,8 @@ inline float cloudLight(float3 point, float skylight, constant Environment &ligh
         float3 world = entry.position;
         uint material = (entry.light >> 19) & 31;
         float3 relative = world - view.eyeTime.xyz;
-        if ((material == 2 || (grass(material) && !shadowMesh)) && dot(relative, relative) < 4096.f) {
-            float fade = 1.f - smoothstep(48.f, 64.f, length(relative));
+        if ((material == 2 || (grass(material) && !shadowMesh)) && dot(relative, relative) < Landscape::windRange * Landscape::windRange) {
+            float fade = 1.f - smoothstep(48.f, float(Landscape::windRange), length(relative));
             float3 wind = sin(world * 0.64f + view.eyeTime.w * 1.35f);
             float strength = 0.55f;
             if (grass(material)) {
@@ -2020,47 +2017,69 @@ inline half3 transmittedScene(float3 point, float3 direction, float range, float
     return mix(sample, initial, half(smoothstep(0.84f, 1.f, edge)));
 }
 
-inline float2 capillarySlope(float2 point, float time) {
-    float4 phase = point.x * float4(4.2f, 1.3f, -5.1f, 8.1f) + point.y * float4(1.6f, -5.7f, 6.8f, 3.2f)
-                 + time * float4(2.1f, 2.45f, -2.96f, 3.18f);
-    float4 wave = sin(phase) + 0.22f * sin(2.f * phase);
+constant float focusSpacing = 0.052f;
+constant float4 waveX = float4(4.2f, 1.3f, -5.1f, 8.1f);
+constant float4 waveZ = float4(1.6f, -5.7f, 6.8f, 3.2f);
+
+inline float4 ripplePhase(float2 point, float time) {
+    return point.x * waveX + point.y * waveZ + time * float4(2.1f, 2.45f, -2.96f, 3.18f);
+}
+
+inline float2 waveSlope(float4 wave) {
     return float2(dot(wave, float4(0.055f, 0.013f, -0.020f, 0.023f)),
                   dot(wave, float4(0.021f, -0.057f, 0.027f, 0.009f)));
 }
 
-inline float2 bentSun(float2 point, float depth, float time, float2 extraSlope, constant Environment &light, texture2d<half> water) {
-    float2 slope = (swell(point, time, water) * 0.42f + capillarySlope(point, time) + extraSlope) * light.look.water.z;
+inline float2 capillarySlope(float2 point, float time) {
+    float4 phase = ripplePhase(point, time);
+    return waveSlope(sin(phase) + 0.22f * sin(2.f * phase));
+}
+
+inline float2 phaseSlope(float4 s, float4 c) {
+    return waveSlope(s * (1.f + 0.44f * c));
+}
+
+// Advance the four waves by one fixed caustic sample spacing.
+inline float2 shiftedSlope(float4 s, float4 c, float4 axis) {
+    float4 x = sin(axis * focusSpacing), y = cos(axis * focusSpacing);
+    return phaseSlope(s * y + c * x, c * y - s * x);
+}
+
+inline float2 bentSun(float2 point, float depth, float time, float2 ripple, float2 wake, constant Environment &light, texture2d<half> water) {
+    float2 slope = (swell(point, time, water) * 0.42f + ripple + wake) * light.look.water.z;
     float3 normal = normalize(float3(slope.x, 1, slope.y));
     float3 direction = refract(-light.sun.xyz, normal, 0.75f);
     return direction.xz * (depth / max(0.1f, -direction.y));
 }
 
-constant float focusSpacing = 0.052f;
-
 // Wake slopes are given at the surface point and one spacing along X and Z.
 inline float sunFocus(float2 surface, float depth, float time, float2 wake, float2 wakeX, float2 wakeZ,
                       constant Environment &light, texture2d<half> water) {
     constexpr float spacing = focusSpacing;
-    float2 center = bentSun(surface, depth, time, wake, light, water);
-    float2 horizontal = bentSun(surface + float2(spacing, 0), depth, time, wakeX, light, water) - center;
-    float2 vertical = bentSun(surface + float2(0, spacing), depth, time, wakeZ, light, water) - center;
+    float4 phase = ripplePhase(surface, time);
+    float4 s = sin(phase), c = cos(phase);
+    float2 center = bentSun(surface, depth, time, phaseSlope(s, c), wake, light, water);
+    float2 horizontal = bentSun(surface + float2(spacing, 0), depth, time, shiftedSlope(s, c, waveX), wakeX, light, water) - center;
+    float2 vertical = bentSun(surface + float2(0, spacing), depth, time, shiftedSlope(s, c, waveZ), wakeZ, light, water) - center;
     float area = abs((spacing + horizontal.x) * (spacing + vertical.y) - horizontal.y * vertical.x);
     return clamp(spacing * spacing / max(area, 0.0006f), 0.25f, 3.f) - 1.f;
 }
 
 inline float focusSun(float2 bottom, float depth, float time, constant Environment &light, texture2d<half> water) {
-    float2 surface = bottom - bentSun(bottom, depth, time, float2(0.f), light, water);
+    float2 ripple = capillarySlope(bottom, time);
+    float2 surface = bottom - bentSun(bottom, depth, time, ripple, float2(0.f), light, water);
     return sunFocus(surface, depth, time, float2(0.f), float2(0.f), float2(0.f), light, water);
 }
 
 inline float focusSunWake(float2 bottom, float surfaceY, float depth, float time, float distance, half sky,
                           constant Environment &light, texture2d<half> water,
                           constant Motion &actors, texture2d<float> roof) {
-    float2 surface = bottom - bentSun(bottom, depth, time, float2(0.f), light, water);
+    float2 ripple = capillarySlope(bottom, time);
+    float2 surface = bottom - bentSun(bottom, depth, time, ripple, float2(0.f), light, water);
     constexpr float spacing = focusSpacing;
     float2 wc = surfaceWake(float3(surface.x, surfaceY, surface.y), time, distance, actors, sky, light, roof) * 2.2f;
     if (dot(wc, wc) < 1.e-8f) return sunFocus(surface, depth, time, float2(0.f), float2(0.f), float2(0.f), light, water);
-    surface = bottom - bentSun(bottom, depth, time, wc, light, water);
+    surface = bottom - bentSun(bottom, depth, time, ripple, wc, light, water);
     wc = surfaceWake(float3(surface.x, surfaceY, surface.y), time, distance, actors, sky, light, roof) * 2.2f;
     float2 wx = surfaceWake(float3(surface.x + spacing, surfaceY, surface.y), time, distance, actors, sky, light, roof) * 2.2f;
     float2 wy = surfaceWake(float3(surface.x, surfaceY, surface.y + spacing), time, distance, actors, sky, light, roof) * 2.2f;
@@ -2080,6 +2099,8 @@ inline float3 dispersedFocus(float2 bottom, float surfaceY, float depth, float t
                           focusSun(bottom - shift, depth, time, light, water));
     return mix(float3(focus), split, fringe.z * (1.f - smoothstep(fringe.x, fringe.y, distance)));
 }
+
+constant bool submergedView = (effects & Feature::submergedView) != 0;
 
 fragment half4 lake(Pixel input [[stage_in]], half4 previous [[color(0)]],
                     texture2d<half> lightmap [[texture(4)]],
@@ -2102,7 +2123,7 @@ fragment half4 lake(Pixel input [[stage_in]], half4 previous [[color(0)]],
                     texture2d<half> atlas [[texture(0)]], texture2d<half> water [[texture(1)]]) {
     half3 lighting = sampleLighting(lightmap, input.blocklight, input.skylight);
     if (input.material == 15) {
-        if (light.settings.x == 0.f) discard_fragment();
+        if (!submergedView) discard_fragment();
     } else if (!waterOnly && input.material != 1) {
         half4 layer = atlas.sample(texel, input.uv, level(0));
         if (layer.a == 0.h) discard_fragment();
@@ -2115,7 +2136,7 @@ fragment half4 lake(Pixel input [[stage_in]], half4 previous [[color(0)]],
             float3 direction = refract(incident, normal, 0.667f);
             float keepPrev = smoothstep(0.004f, 0.025f, float(brightest(abs(background - snapshot.read(uint2(input.clip.xy)).rgb))));
             half3 refractedBg = transmittedScene(point, direction, 0.18f, input.clip.z, background, view,
-                                                 snapshot, opaqueDepth, !light.settings.x);
+                                                 snapshot, opaqueDepth, !submergedView);
             background = mix(refractedBg, background, half(keepPrev));
             float fresnel = waterFresnel(dot(-incident, normal));
             half3 sky = half3(sqrt(reflectedSky(input.world, reflect(incident, normal), light, panorama, cloudLayers)));
@@ -2123,7 +2144,7 @@ fragment half4 lake(Pixel input [[stage_in]], half4 previous [[color(0)]],
         }
         return half4(mix(background, layer.rgb * input.tint * lighting, layer.a), 1.h);
     }
-    float behind = light.settings.x == 0.f ? opaqueDepth.read(uint2(input.clip.xy)) : 0.f;
+    float behind = submergedView ? 0.f : opaqueDepth.read(uint2(input.clip.xy));
     if (quad_all(input.clip.z <= behind)) return previous;
     float3 incident = input.world - view.eyeTime.xyz;
     float distance = length(incident);
@@ -2141,11 +2162,18 @@ fragment half4 lake(Pixel input [[stage_in]], half4 previous [[color(0)]],
     }
     float3 normal = baseNormal;
     float upness = baseNormal.y;
-    float2 waves = swell(input.world.xz, view.eyeTime.w, water);
     float3 base = waterBase(input.tint * lighting, light);
+    // With no refraction or wakes a downward-facing surface keeps its
+    // orientation through the wave perturbation. Only its tint contributes.
+    if (!refractive && !wakes && submergedView && quad_all(normal.y < -0.1f)) {
+        base *= float(brightest(lighting));
+        half3 through = mix(previous.rgb * previous.rgb, half3(base * base), softWater ? 0.14h : 0.18h);
+        return half4(sqrt(max(through, 0.h)), 1.h);
+    }
+    float2 waves = swell(input.world.xz, view.eyeTime.w, water);
     float range = waterRange(light);
-    bool horizontalSurface = geomNormal.y > 0.5f && light.haze.w && !light.settings.x;
-    float surfaceWeight = (light.haze.w && !light.settings.x)
+    bool horizontalSurface = geomNormal.y > 0.5f && light.haze.w && !submergedView;
+    float surfaceWeight = (light.haze.w && !submergedView)
         ? (softWater ? smoothstep(-0.08f, 0.68f, upness) : float(geomNormal.y > 0.5f)) : 0.f;
     bool surface = softWater ? (surfaceWeight > 0.01f) : horizontalSurface;
     float fade = horizontalSurface ? smoothstep(range * 0.5f, range, distance) : 0.f;
@@ -2170,7 +2198,7 @@ fragment half4 lake(Pixel input [[stage_in]], half4 previous [[color(0)]],
     if (wakes && distance < 32.f && abs(upness) > 0.6f)
         change += surfaceWake(input.world, view.eyeTime.w, distance, motion, input.skylight, light, roof)
                 * detail * light.look.water.z;
-    float slopeMask = (softWater && !light.settings.x && geomNormal.y >= -0.05f)
+    float slopeMask = (softWater && !submergedView && geomNormal.y >= -0.05f)
         ? smoothstep(0.985f, 0.35f, min(geomNormal.y, upness)) : 0.f;
     float cascadeCrest = 0.f;
     if (slopeMask > 0.001f) {
@@ -2202,7 +2230,7 @@ fragment half4 lake(Pixel input [[stage_in]], half4 previous [[color(0)]],
     float3 direction = reflect(incident, normal);
     half4 reflection = 0;
     bool trace = useRays && normal.y > 0.f && weight >= 0.08f;
-    bool interior = refractive && light.settings.x && normal.y < -0.1f;
+    bool interior = refractive && submergedView && normal.y < -0.1f;
     if (interior) {
         float cosine = saturate(dot(-incident, normal));
         weight = softWater ? (1.f - smoothstep(0.595f, 0.725f, cosine))
@@ -2238,7 +2266,7 @@ fragment half4 lake(Pixel input [[stage_in]], half4 previous [[color(0)]],
     half3 transmitted = previous.rgb * previous.rgb;
     half3 pigment = half3(base * base);
     float edgeSoft = 1.f;
-    if (light.settings.x == 0.f) {
+    if (!submergedView) {
         float inverseW = input.clip.w + view.inverse[2].w * (behind - input.clip.z);
         float thickness = distance * max(0.f, input.clip.w / max(inverseW, 1.e-6f) - 1.f) * (2.f - light.look.water.x);
         half pathLength = half(min(thickness, 256.f));

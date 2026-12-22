@@ -103,7 +103,7 @@ int main(int argc, char **argv) {
             @"traceLight", @"traceBlockShadow", @"applyLight", @"probeLight", @"probeLamp",
             @"svgfStep1", @"svgfStep3", @"integrateFog", @"cloudAtlas",
             @"volumetricClouds", @"bloomPrefilter", @"bloomDown", @"bloomUp",
-            @"resolve",
+            @"resolve", @"restoreTerrain",
             @"dispatchDistant", @"emitDistant", @"emitMountain", @"shadeDistant", @"compositeDistant",
             @"skyTransmittance", @"skyMultipleScattering", @"skyRadiance", @"skyAerial",
             @"coverage", @"spreadLight", @"collectEmitters", @"bucketEmitters", @"modelBounds"
@@ -111,14 +111,14 @@ int main(int argc, char **argv) {
         uint checked = 0;
         for (const auto &profile : profiles) {
             auto values = [MTLFunctionConstantValues new];
-            bool useRays = true, useVisibility = true, solidCaster = profile.shadowMesh;
+            bool useRays = true, mainTerrain = !profile.shadowMesh, solidCaster = profile.shadowMesh;
             bool customTexture = profile.customTexture, useModels = profile.useModels;
             bool waterOnly = profile.waterOnly, shadowMesh = profile.shadowMesh;
             uint rate = profile.rate, quality = profile.quality, effects = profile.effects;
             [values setConstantValue:&useRays type:MTLDataTypeBool atIndex:0];
             [values setConstantValue:&rate type:MTLDataTypeUInt atIndex:2];
             [values setConstantValue:&shadowMesh type:MTLDataTypeBool atIndex:3];
-            [values setConstantValue:&useVisibility type:MTLDataTypeBool atIndex:4];
+            [values setConstantValue:&mainTerrain type:MTLDataTypeBool atIndex:4];
             [values setConstantValue:&quality type:MTLDataTypeUInt atIndex:5];
             [values setConstantValue:&customTexture type:MTLDataTypeBool atIndex:6];
             [values setConstantValue:&effects type:MTLDataTypeUInt atIndex:7];
@@ -139,12 +139,19 @@ int main(int argc, char **argv) {
                 if (!specialize(library, name, values, profile.name)) return 6;
                 ++checked;
             }
+            uint submerged = effects | Feature::submergedView;
+            [values setConstantValue:&submerged type:MTLDataTypeUInt atIndex:7];
+            if (!specialize(library, @"lake", values, profile.name)) return 6;
+            ++checked;
             // Before the first ray scene is published, water and glass share a raster-only pass.
             uint fullRate = 0;
             [values setConstantValue:&off type:MTLDataTypeBool atIndex:0];
             [values setConstantValue:&fullRate type:MTLDataTypeUInt atIndex:2];
             [values setConstantValue:&off type:MTLDataTypeBool atIndex:8];
             [values setConstantValue:&off type:MTLDataTypeBool atIndex:10];
+            if (!specialize(library, @"lake", values, profile.name)) return 6;
+            ++checked;
+            [values setConstantValue:&effects type:MTLDataTypeUInt atIndex:7];
             if (!specialize(library, @"lake", values, profile.name)) return 6;
             ++checked;
         }

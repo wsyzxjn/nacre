@@ -6,7 +6,6 @@ import dev.nacre.distant.DistantMesher;
 import dev.nacre.distant.DistantProjection;
 import dev.nacre.distant.DistantTracker;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
-import it.unimi.dsi.fastutil.longs.LongCollection;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongSet;
 import java.nio.ByteBuffer;
@@ -59,7 +58,7 @@ public final class DistantWorld {
 
     private DistantSession session;
     private ClientLevel sessionLevel;
-    private final DistantProjection.Coverage coverage = new DistantProjection.Coverage();
+    final DistantProjection.Coverage coverage = new DistantProjection.Coverage();
     private long cachedMaskRevision;
     private DistantProjection.SectionMask cachedMask;
     private int uploadedStyleRevision = -1;
@@ -105,8 +104,7 @@ public final class DistantWorld {
 
     void render(long nativeHandle, ClientLevel level, LevelRenderState state, int targetWidth, int targetHeight,
                 Matrix4fc projection, Matrix4fc viewRotation, Vec3 eye,
-                LongSet residentSections, LongSet emptySections, LongCollection hiddenSections,
-                IntBuffer visibility, float reach) {
+                LongArrayList hiddenSections, IntBuffer visibility, float reach) {
         DistantConfig.Values cfg = DistantConfig.current();
         if (!cfg.enabled() || level == null) {
             if (session != null) {
@@ -154,7 +152,7 @@ public final class DistantWorld {
         DistantProjection.depthTransform(projection, distantProj, depthTransform);
 
         float nearEnd = client.options.getEffectiveRenderDistance() * 16f;
-        var mask = coverage.update(residentSections, emptySections, hiddenSections, visibility, eye, nearEnd, reach);
+        var mask = coverage.update(hiddenSections, visibility, eye, nearEnd, reach);
         if (cachedMask != mask) {
             cachedMask = mask;
             if (maskBuf.capacity() < cachedMask.flags().length) {

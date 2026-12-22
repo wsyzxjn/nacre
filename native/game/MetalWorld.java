@@ -11,8 +11,6 @@ import dev.nacre.metal.WorldFrame;
 import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
-import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
-import it.unimi.dsi.fastutil.longs.LongSet;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
@@ -69,10 +67,9 @@ public final class MetalWorld {
     private static int modelChannels;
     private static ByteBuffer updates = ByteBuffer.allocateDirect(1 << 20).order(ByteOrder.nativeOrder());
     private static int records;
-    private static final LongSet resident = new LongOpenHashSet();
-    private static final LongSet empty = new LongOpenHashSet();
     private static final Long2ObjectMap<RenderSection> unbuilt = new Long2ObjectOpenHashMap<>();
     private static final LongArrayList hidden = new LongArrayList();
+    private static SortedRenderLists visibilitySource;
     private static final long SEARCH_NANOS = 1_000_000_000L;
     private static float reach;
     private static long handle;
@@ -149,9 +146,10 @@ public final class MetalWorld {
 
     public static void remove(RenderSection section) {
         lightVolume.invalidate(section.getChunkX(), section.getChunkY(), section.getChunkZ());
-        resident.remove(key(section));
-        empty.remove(key(section));
-        unbuilt.remove(key(section));
+        long key = key(section);
+        distant.coverage.setResident(key, false);
+        distant.coverage.setEmpty(key, false);
+        unbuilt.remove(key);
         reserve(section, 0);
         updates.putInt(0).putInt(0).putInt(0);
     }
@@ -165,9 +163,9 @@ public final class MetalWorld {
     }
 
     public static void built(RenderSection section, BuiltSectionInfo info) {
-        unbuilt.remove(key(section));
-        if (info != null && (info.flags & RenderSectionFlags.MASK_HAS_BLOCK_GEOMETRY) == 0) empty.add(key(section));
-        else empty.remove(key(section));
+        long key = key(section);
+        unbuilt.remove(key);
+        distant.coverage.setEmpty(key, info != null && (info.flags & RenderSectionFlags.MASK_HAS_BLOCK_GEOMETRY) == 0);
     }
 
     public static void visibility(SortedRenderLists lists, float searchDistance) {
@@ -179,6 +177,10 @@ public final class MetalWorld {
             if (section.getSearchToken() == -1 && now - section.getPendingUpdateSince() > SEARCH_NANOS)
                 hidden.add(key(section));
         }
+        // Sodium publishes a new SortedRenderLists on rebuild. The timeout for
+        // unbuilt sections above must still advance while the lists are reused.
+        if (lists == visibilitySource) return;
+        visibilitySource = lists;
         MemoryUtil.memSet(MemoryUtil.memAddress(uniforms) + UNIFORM_BYTES, 0, uniforms.capacity() - UNIFORM_BYTES);
         var regions = lists.iterator(false);
         while (regions.hasNext()) {
@@ -207,9 +209,7 @@ public final class MetalWorld {
                 layers[layer] = mesh == null ? null : mesh.getVertexData().getDirectBuffer();
                 if (mesh != null) bytes += layers[layer].remaining();
             }
-            long origin = key(output.section);
-            if (bytes > 0) resident.add(origin);
-            else resident.remove(origin);
+            distant.coverage.setResident(key(output.section), bytes > 0);
             reserve(output.section, bytes + 2 * SEGMENT_BYTES);
             for (var layer : layers) updates.putInt(layer == null ? 0 : layer.remaining());
             for (int layer = 0; layer < 2; ++layer) {
@@ -358,7 +358,7 @@ public final class MetalWorld {
         updates.clear();
         records = 0;
         distant.render(handle, client.level, level, target.width, target.height, projection, camera.viewRotationMatrix,
-                eye, resident, empty, hidden, visibilityBits, reach);
+                eye, hidden, visibilityBits, reach);
         if (anchor.follow(eye.x, eye.z)) lightVolume.relocate();
         models.clear();
         boolean reflect = reflections(underwater);
@@ -380,10 +380,10 @@ public final class MetalWorld {
             resolved.destroyBuffers();
             resolved = null;
         }
-        resident.clear();
-        empty.clear();
+        distant.coverage.clear();
         unbuilt.clear();
         hidden.clear();
+        visibilitySource = null;
         motion.reset();
         lightVolume.clear();
         materialSource = null;

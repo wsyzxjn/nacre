@@ -31,7 +31,8 @@ enum Bits : unsigned {
     softWater = 1u << 25,
     // Set at runtime rather than by a profile.
     otherWorld = 1u << 26,
-    surfaceMaps = 1u << 27
+    surfaceMaps = 1u << 27,
+    submergedView = 1u << 28
 };
 }
 
@@ -42,4 +43,9 @@ enum Bits : unsigned {
     glass = 1u << 1,
     water = 1u << 2
 };
+}
+
+namespace Landscape {
+enum Part : unsigned { all, background, foreground, stationary, animated };
+enum : unsigned { windRange = 64 };
 }

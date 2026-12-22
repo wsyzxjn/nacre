@@ -4,6 +4,18 @@ struct LocalLights {
     uint count = 0, fogMask = 0;
     struct Source { simd_float4 position, color; };
     Source sources[8] = {};
+
+    // A smooth translation can keep the indirect history. Switching emitters,
+    // changing their power or teleporting needs an immediate full update.
+    bool movedFrom(const LocalLights &last, float tolerance) const {
+        if (count != last.count) return true;
+        for (uint i = 0; i < count; ++i) {
+            const auto &a = sources[i], &b = last.sources[i];
+            if (simd_any(a.color != b.color) || simd_distance_squared(a.position, b.position) > tolerance * tolerance)
+                return true;
+        }
+        return false;
+    }
 };
 
 struct ModelDraw {

@@ -51,7 +51,8 @@ static Pipeline distantPipeline(bool water, bool sky, uint flags) {
 }
 
 struct DistantRenderer {
-    Pipeline terrain, water, resolve;
+    Pipeline terrain, water;
+    std::array<Pipeline, 4> resolve = {};
     Texture color, distantDepth, nextColor, nextDepth;
     Pipeline mountain;
     HeapPool heaps{"distant", MTLStorageModeShared, 64ul << 20, 64ul << 20};
@@ -96,9 +97,6 @@ struct DistantRenderer {
 
     DistantRenderer(bool sky, uint flags) {
         configure(sky, flags);
-        auto desc = screenDescriptor(shader(@"compositeDistant"));
-        distantBlend(desc.colorAttachments[0], true);
-        resolve = renderPipeline(desc);
     }
 
     void drainRetired() {
@@ -282,13 +280,19 @@ struct DistantRenderer {
         auto age = std::abs(time - cached.settings.z);
         if (split) {
             if (!shadow || lastWork != lastDraw || age >= 2.f * maxAge[quality]) return false;
-        } else if (sequence - lastRefresh >= interval[quality] + uint(shadow) ||
-                   age > maxAge[quality] + (shadow ? 1.f / 60.f : 0.f)) return false;
+        } else {
+            // With a fixed eye the projection is a rotation, without parallax.
+            bool sameEye = simd_all(frame.eye.xyz == cached.eye.xyz);
+            // Keep the two terrain refreshes from routinely landing on the same frame.
+            bool busy = shadow || renderer.backgroundDrawn;
+            if (sequence - lastRefresh >= (sameEye ? 24u : interval[quality]) + uint(busy) ||
+                age > (sameEye ? 0.1f : maxAge[quality]) + (busy ? 1.f / 60.f : 0.f)) return false;
+        }
         frame.settings.w = renderer.environment.settings.x;
         for (auto &column : frame.clip.columns) column.y = -column.y;
         DistantResolve display{{}, frame.transform, uint(simd_any(jitter != 0.f))};
         if (!project(frame, cached, corners(scene, jitter), display.clip)) return false;
-        Recording recording(host);
+        Recording recording(host, true);
         drainRetired();
         composite(recording, renderer, display);
         ++reused;
@@ -454,11 +458,22 @@ struct DistantRenderer {
     }
 
     void composite(const Recording &recording, const Renderer &renderer, const DistantResolve &frame) {
-        auto encoder = recording.main(renderer.color, renderer.depth, true, true);
-        encoder.label = @"Nacre distant resolve";
+        const auto &guides = renderer.guides;
+        bool material = recording.resumeMain && guides.geometry;
+        bool local = recording.resumeMain && renderer.environment.localRange > 0.f;
+        auto &state = resolve[uint(material) | (uint(local) << 1)];
+        if (!state) {
+            auto desc = screenDescriptor(shader(@"compositeDistant"));
+            distantBlend(desc.colorAttachments[0], true);
+            guideFormats(desc.colorAttachments, (material ? guideMask : 0u) | (local ? dynamicLights : 0u), false);
+            state = renderPipeline(desc);
+        }
+        auto encoder = recording.main(renderer.color, renderer.depth, true, true, material ? guides.geometry : nil,
+                                      material ? guides.albedo : nil, local ? guides.receiver : nil);
+        if (!recording.resumeMain) encoder.label = @"Nacre distant resolve";
         hold(renderer.test);
         [encoder setDepthStencilState:renderer.test];
-        pipeline(encoder, resolve);
+        pipeline(encoder, state);
         constants<MTLRenderStageFragment>(frame);
         bindTexture(encoder, color, 0);
         bindTexture(encoder, distantDepth, 1);

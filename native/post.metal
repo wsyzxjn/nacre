@@ -2,6 +2,7 @@ struct Resolve {
     float4x4 reprojection;
     float4x4 inverse;
     float4x4 cloudReprojection;
+    float4x4 fogMap;
     float4 size;
     float4 sun;
     float4 color, effects;
@@ -30,11 +31,35 @@ fragment SceneDepth seedDepth(ScreenPosition input [[stage_in]], depth2d<float, 
     return {source.read(uint2(input.position.xy))};
 }
 
+struct TerrainSample {
+    half4 color [[color(0)]];
+    float depth [[depth(any)]];
+    half4 geometry [[color(1), function_constant(writeGuides)]];
+    half4 albedo [[color(2), function_constant(writeGuides)]];
+    half4 receiver [[color(3), function_constant(dynamicLight)]];
+};
+fragment TerrainSample restoreTerrain(ScreenPosition input [[stage_in]], texture2d<half, access::read> color [[texture(0)]],
+                                      depth2d<float, access::read> depth [[texture(1)]],
+                                      texture2d<half, access::read> geometry [[texture(9), function_constant(writeGuides)]],
+                                      texture2d<half, access::read> albedo [[texture(10), function_constant(writeGuides)]],
+                                      texture2d<half, access::read> receiver [[texture(8), function_constant(dynamicLight)]]) {
+    uint2 pixel = uint2(input.position.xy);
+    TerrainSample r = {};
+    r.color = color.read(pixel);
+    r.depth = depth.read(pixel);
+    if (writeGuides) {
+        r.geometry = geometry.read(pixel);
+        r.albedo = albedo.read(pixel);
+    }
+    if (dynamicLight) r.receiver = receiver.read(pixel);
+    return r;
+}
+
 struct LightFrame {
     float4x4 previous;
     float4 offset;
     float4 sampling;
-    // y: 1 after moving lamps or the moon changed, 2 after block lights did.
+    // y: 1 for a light change, 2 after a field edit, 3 for a moving emitter.
     uint4 progress;
 };
 
@@ -440,7 +465,7 @@ kernel void traceBlockShadow(constant View &view [[buffer(0)]],
         }
     }
     float past = total > 0.01f ? length / total : 0.f;
-    uint period = !photo && frame.progress.y < 2u && past >= 12.f ? 4u : 1u;
+    uint period = !photo && frame.progress.y != 2u && past >= 12.f ? 4u : 1u;
     uint2 block = gid >> 3u;
     bool traced = period == 1u || (((block.x & 1u) * 2u + (block.y & 1u) * 3u + uint(frame.sampling.z)) & 3u) == 0u;
     float4 result = float4(1.f, 0.f, depthNorm, 0.f);
@@ -626,8 +651,11 @@ fragment LightSamples traceLight(ScreenPosition input [[stage_in]], constant Vie
                 }
             }
             uint2 block = uint2(input.position.xy) >> 3u;
-            if (sumW > 0.01f && frame.progress.y == 0u && frame.progress.w == 0u)
-                period = sumLen >= 12.f * sumW ? 4u : sumLen >= 4.f * sumW ? 2u : 1u;
+            if (sumW > 0.01f && frame.progress.w == 0u) {
+                if (frame.progress.y == 3u && sumLen >= 2.f * sumW) period = 2u;
+                if (frame.progress.y == 0u)
+                    period = sumLen >= 12.f * sumW ? 4u : sumLen >= 4.f * sumW ? 2u : 1u;
+            }
             uint slot = period == 4u ? (block.x & 1u) * 2u + (block.y & 1u) * 3u : block.x + block.y;
             traced = ((slot + uint(frame.sampling.z)) & (period - 1u)) == 0u;
         }
@@ -963,6 +991,8 @@ fragment LitDepth applyLight(ScreenPosition input [[stage_in]], half4 previous [
     bool edge = (nativeSvgf && bounce.r < 0.h)
              || abs(1.f - inverseW * float(bounce.r)) > (nativeSvgf ? 0.032f + 0.03f * inverseW : tolerance);
     bool fallback = edge;
+    half4 edgeLight = 0.h;
+    half edgeWeight = 0.h;
     if (nativeSvgf && edge && inverseW * 24.5f > 1.f) {
         float2 sz = float2(history.get_width(), history.get_height());
         float2 fpos = input.uv * sz - 0.5f;
@@ -995,6 +1025,12 @@ fragment LitDepth applyLight(ScreenPosition input [[stage_in]], half4 previous [
                 if (w > 1.e-4h) {
                     bSum += h.gba * w;
                     wSum += w;
+                    // Keep direct light on the same surface as the reconstructed
+                    // bounce. A nearest tap can be across a silhouette.
+                    if (rz < 2.h) {
+                        edgeLight += local.read(uint2(tap)) * w;
+                        edgeWeight += w;
+                    }
                 }
             }
         }
@@ -1007,7 +1043,8 @@ fragment LitDepth applyLight(ScreenPosition input [[stage_in]], half4 previous [
         bounce = history.sample(texel, input.uv, level(0));
         if (abs(1.f - inverseW * abs(float(bounce.r))) > tolerance) return litDepth(previous, depth);
     }
-    half4 lights = edge ? local.sample(texel, input.uv, level(0)) : local.sample(smoothEdge, input.uv, level(0));
+    half4 lights = edgeWeight > 1.e-3h ? edgeLight / edgeWeight :
+                   edge ? local.sample(texel, input.uv, level(0)) : local.sample(smoothEdge, input.uv, level(0));
     if (denoiseRays) bounce.gba = saturate(edge ? denoised.sample(texel, input.uv, level(0)).rgb
                                               : denoised.sample(smoothEdge, input.uv, level(0)).rgb);
     bool lit = dynamicLight && any(lights.gba > 0.h);
@@ -1293,14 +1330,15 @@ fragment half4 volumetricClouds(ScreenPosition input [[stage_in]], constant Reso
     float3 direction = normalize(farPoint.xyz * uniforms.inverse[2].w - uniforms.inverse[2].xyz * farPoint.w);
     float2 span = cloudSpan(direction.y, uniforms.cloud);
     if (span.y <= 0.f) return half4(0.h, 0.h, 0.h, 1.h);
-    // March one 8x8 tile in four each frame and carry the rest in reprojected history.
+    // March one of eight interleaved 8x8 tile groups. Areas outside
+    // the reprojected image still get a full march on their first frame.
     bool reuse = uniforms.tone.w > 0.5f;
     uint steps = quality == 0 ? 8u : quality == 1 ? 10u : quality == 2 ? 14u : 18u;
     uint frame = uint(uniforms.tone.z);
     uint2 tile = uint2(input.position.xy) >> 3u;
-    uint turn = (tile.x & 1u) + 2u * ((tile.x ^ tile.y) & 1u);
-    bool carried = reuse && turn != (frame & 3u);
-    if (reuse && !carried && (((frame >> 2u) + (tile.x >> 1u) + 2u * (tile.y >> 1u)) & 3u) != 0u) {
+    uint turn = (tile.x & 1u) | (((tile.x ^ tile.y) & 3u) << 1u);
+    bool carried = reuse && turn != (frame & 7u);
+    if (reuse && !carried && (((frame >> 3u) + (tile.x >> 1u)) & 1u) != 0u) {
         // The resolve skips clouds behind terrain. Refresh those once in sixteen frames, ready for when they reappear.
         float2 pixel = uniforms.size.xy;
         float4 corners = min(depth.gather(texel, input.uv - pixel), depth.gather(texel, input.uv + pixel));
@@ -1314,8 +1352,8 @@ fragment half4 volumetricClouds(ScreenPosition input [[stage_in]], constant Reso
         float2 prior = priorCloud(direction * (span.x + 0.5f * span.y), uniforms);
         if (prior.x >= 0.f) return cloudPrev.sample(smoothEdge, prior, level(0));
     }
-    // Advance the noise once per round so that all four tile groups converge alike.
-    uint2 bnCoord = (uint2(input.position.xy) + (frame >> 2u) * uint2(37u, 73u)) & 127u;
+    // Advance the noise once per round so that all groups converge alike.
+    uint2 bnCoord = (uint2(input.position.xy) + (frame >> 3u) * uint2(37u, 73u)) & 127u;
     float4 bn = float4(blueNoise.read(bnCoord));
     float stride = span.y / float(steps);
     float3 origin = float3(uniforms.wind.x, -uniforms.cloud.x, uniforms.wind.y);
@@ -1412,7 +1450,7 @@ fragment half4 volumetricClouds(ScreenPosition input [[stage_in]], constant Reso
             float motion = length((prevUV - input.uv) / (uniforms.size.xy * 2.f));
             half4 prior = cloudPrev.sample(smoothEdge, prevUV, level(0));
             float alphaDiff = abs(float(result.a - prior.a));
-            float blend = mix(0.2f, 0.5f, saturate(smoothstep(0.f, 6.f, motion) + smoothstep(0.25f, 0.65f, alphaDiff) * 0.45f));
+            float blend = mix(0.32f, 0.65f, saturate(smoothstep(0.f, 6.f, motion) + smoothstep(0.25f, 0.65f, alphaDiff) * 0.45f));
             result = mix(prior, result, half(blend));
         }
     }
@@ -1562,6 +1600,9 @@ inline half3 ambient(float2 uv, float4 origin, float3 position, float3 normal, f
     float obscured = 0;
     half3 bounce = 0;
     for (uint index = 0; index < samples; ++index) {
+        // A clear neighborhood in all four directions rarely has a
+        // meaningful contribution at the remaining six offsets.
+        if (quality == 3 && index == 4 && simd_max(obscured) < 0.01f) break;
         float2 point = saturate(uv + offsets[quality == 0 ? index * 2 : index] * radius);
         float2 shift = (point - uv) * float2(2.f, -2.f);
         float4 sample = origin + shift.x * uniforms.inverse[0] + shift.y * uniforms.inverse[1]
@@ -1723,7 +1764,9 @@ fragment Resolved resolve(ScreenPosition input [[stage_in]], constant Resolve &u
     if (volumetric) {
         float layer = sqrt(saturate((currentDepth > 0.f ? distance : mistRange) / mistRange));
         float slice = (layer * (fog.get_depth() - 1) + 0.5f) / fog.get_depth();
-        half4 scattering = fog.sample(smoothEdge, float3(uv, slice), level(0));
+        float4 fogClip = uniforms.fogMap * clip;
+        float2 fogUV = fogClip.xy / fogClip.w * float2(0.5f, -0.5f) + 0.5f;
+        half4 scattering = fog.sample(smoothEdge, float3(fogUV, slice), level(0));
         radiance = radiance * scattering.a + scattering.rgb;
     }
     half3 color = agxToneMap(float3(radiance), uniforms.color.x, uniforms.tone.x, uniforms.tone.y, uniforms.color.z);

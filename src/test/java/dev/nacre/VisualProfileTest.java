@@ -182,6 +182,7 @@ class VisualProfileTest {
         for (var name : constants) expected.put(name, 1 << expected.size());
         expected.put("otherWorld", 1 << Feature.values().length);
         expected.put("surfaceMaps", 1 << Feature.values().length + 1);
+        expected.put("submergedView", 1 << Feature.values().length + 2);
         assertEquals(expected, bits(shader, "Feature"));
         assertEquals(Map.of("emission", LightVolume.EMISSION, "glass", LightVolume.GLASS, "water", LightVolume.WATER),
                 bits(shader, "Field"));

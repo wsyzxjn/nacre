@@ -217,8 +217,7 @@ final class DistantSession {
 
             // Queue any resident bricks that entered meshRadius after camera movement.
             boolean queued = false;
-            for (var entry : bricks[lod].entrySet()) {
-                long key = entry.getKey();
+            for (Long key : bricks[lod].keySet()) {
                 if (gpuMeshes.containsKey(key) || emptyMeshes.contains(key)) continue;
                 if (view.distance(key) <= mRadius && dirtyMeshes[lod].add(key)) queued = true;
             }
@@ -232,19 +231,17 @@ final class DistantSession {
                     view.meshRadius(lod) + regionSpan + BrickPos.brickBlocks(lod) * 2f);
             if (bricks[lod].size() <= 1024) continue;
             int evicted = 0;
-            for (var entry : bricks[lod].entrySet()) {
+            for (Long key : bricks[lod].keySet()) {
                 if (evicted >= 256) break;
-                long key = entry.getKey();
                 long rKey = BrickPos.regionOf(key);
-                if (dirtySaveRegions.contains(rKey) || !diskRegions.contains(rKey)) continue;
-                if (distanceToRegion(rKey, regionSpan, view.x, view.z) > evictDist) {
-                    bricks[lod].remove(key);
-                    dirtyMeshes[lod].remove(key);
-                    pendingUploads[lod].remove(key);
-                    loadedRegions.remove(rKey);
-                    if (gpuMeshes.remove(key) != null) pendingRemovals.add(key);
-                    ++evicted;
-                }
+                if (distanceToRegion(rKey, regionSpan, view.x, view.z) <= evictDist ||
+                        dirtySaveRegions.contains(rKey) || !diskRegions.contains(rKey)) continue;
+                bricks[lod].remove(key);
+                dirtyMeshes[lod].remove(key);
+                pendingUploads[lod].remove(key);
+                loadedRegions.remove(rKey);
+                if (gpuMeshes.remove(key) != null) pendingRemovals.add(key);
+                ++evicted;
             }
         }
     }

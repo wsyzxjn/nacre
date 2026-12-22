@@ -1,7 +1,7 @@
 #pragma once
 
 struct Resolve {
-    simd_float4x4 reprojection, inverse, cloudReprojection;
+    simd_float4x4 reprojection, inverse, cloudReprojection, fogMap;
     simd_float4 size, sun, color, effects;
     simd_float2 water, wind;
     simd_float4 cloud, solar, white;
@@ -33,6 +33,10 @@ struct Post {
     std::array<Texture, bloomLevels> bloom = {};
     std::array<Texture, 2> cloudHistory = {};
     Texture fog;
+    View fogView = {};
+    uint fogRevision = 0;
+    LocalLights fogSources = {};
+    simd_float4 fogClimate = {};
     id<MTLComputePipelineState> scatter;
     uint tier;
     std::array<Texture, 2> histories;
@@ -58,10 +62,32 @@ struct Post {
         if (flags & fogLighting) scatter = computePipeline(@"integrateFog");
     }
 
+    bool projectFog(const View &view, const Lighting &light, const LocalLights &sources,
+                    const LightField &field, simd_float4x4 &map) const {
+        if (!valid || wet != bool(light.settings.x) || fogRevision != field.revisions ||
+            std::abs(view.eyeTime.w - fogView.eyeTime.w) >= 0.04f ||
+            simd_distance_squared(view.eyeTime.xyz, fogView.eyeTime.xyz) >= 0.08f * 0.08f ||
+            simd_any(light.climate != fogClimate) || simd_any(light.weather != prevWeather) ||
+            simd_distance_squared(light.sun.xyz, prevSun) > 1.e-6f ||
+            sources.fogMask != fogSources.fogMask ||
+            (sources.fogMask && memcmp(&sources, &fogSources, sizeof(sources)))) return false;
+        if (view.sameCamera(fogView)) return true;
+
+        // The volume stores integrated light along a direction. Rotate the rays
+        // into its original camera only while all four corners are close.
+        auto projection = simd_mul(fogView.clip, view.inverse);
+        for (float x : {-1.f, 1.f}) for (float y : {-1.f, 1.f}) {
+            auto p = simd_mul(projection, simd_float4{x, y, 0.f, 1.f});
+            if (p.w <= 0.f || simd_any(simd_abs(p.xy - simd_float2{x, y} * p.w) >= 0.025f * p.w)) return false;
+        }
+        map = projection;
+        return true;
+    }
+
     void illuminate(Command command, Texture source, const View &view, const Lighting &light, Texture shadows,
                     Texture mountains, Texture shade, const LightField &field, const LocalLights &sources,
                     Texture density, Texture lamps, Texture blueNoise) {
-        uint step = tier < 2 ? 16 : 12;
+        uint step = tier < 2 ? 16 : std::clamp(uint(source.height / 90), 12u, 16u);
         uint width = (source.width + step - 1) / step, height = (source.height + step - 1) / step;
         if (fog.width != width || fog.height != height) {
             fog = volumeImage(MTLPixelFormatRGBA16Float, width, height, tier < 2 ? 32 : 48);
@@ -122,7 +148,14 @@ struct Post {
         params.weather = light.weather;
         params.solar = light.sun;
         params.waterTint = light.waterTint;
-        if (scatter) illuminate(command, source, view, light, shadows, mountains, shade ?: clouds, field, sources, volume, lamps, blueNoise);
+        params.fogMap = matrix_identity_float4x4;
+        if (scatter && !projectFog(view, light, sources, field, params.fogMap)) {
+            illuminate(command, source, view, light, shadows, mountains, shade ?: clouds, field, sources, volume, lamps, blueNoise);
+            fogView = view;
+            fogRevision = field.revisions;
+            fogSources = sources;
+            fogClimate = light.climate;
+        }
         bool cloudActive = !underwater && light.haze.w && cloudRange > 0 && look.sky.w > 0;
         if (cloudActive) {
             params.cloud = {light.settings.z - view.eyeTime.y, cloudRange, look.sky.w, light.sun.w};

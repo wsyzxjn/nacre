@@ -13,7 +13,7 @@ struct Irradiance {
     Pipeline lampPipeline;
     std::array<Texture, 2> probes = {}, moments = {};
     Texture lamps;
-    uint activeIndex = 0, fieldVersion = 0, updates = 0, pendingPasses = 0;
+    uint activeIndex = 0, fieldVersion = 0, updates = 0, pendingPasses = 0, refineDelay = 0;
     bool hasHistory = false, hadLights = false;
     simd_float4 prevOrigin = {};
     simd_float3 sun = {};
@@ -47,12 +47,8 @@ struct Irradiance {
                  Texture shadows, bool shadowReady, Texture lightmap, id<MTLIntersectionFunctionTable> localTable, const LocalLights &sources) {
         bool changed = fieldVersion != field.revisions;
         auto lights = field.reaching(sources);
-        bool move = lights.count != previous.count;
-        for (uint index = 0; !move && index < lights.count; ++index) {
-            auto &last = previous.sources[index];
-            const auto &current = lights.sources[index];
-            move = simd_distance_squared(last.position, current.position) > 0.01f || simd_any(last.color != current.color);
-        }
+        bool move = lights.movedFrom(previous, 0.1f);
+        bool gradual = move && !lights.movedFrom(previous, 0.5f);
         if (move || changed) {
             previous = lights;
             if (localTable && sources.count && field.cells) {
@@ -71,7 +67,15 @@ struct Irradiance {
         bool lampChange = move && (sources.count || hadLights);
         bool lightChange = simd_distance(sun, light.sun.xyz) >= 0.01f || std::abs(daylight - light.sunlight.w) >= 0.02f ||
                            std::abs(moonlight - light.moonlight.w) >= 0.02f;
-        if (changed || lightChange || lampChange) pendingPasses = 3;
+        if (changed || lightChange || lampChange) {
+            // Update the first bounce now. If the lamp keeps moving, spend
+            // the other two passes refining its new position once it stops.
+            pendingPasses = 3;
+            refineDelay = gradual && !changed && !lightChange ? 5 : 0;
+        } else if (refineDelay) {
+            --refineDelay;
+            return;
+        }
         if (!pendingPasses) return;
         sun = light.sun.xyz;
         daylight = light.sunlight.w;

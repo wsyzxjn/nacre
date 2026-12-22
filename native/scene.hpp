@@ -154,6 +154,7 @@ struct TransparentRun {
 struct Scene {
     Buffer bases, mask, indices, scratch;
     std::array<Buffer, 3> batches = {};
+    std::array<Buffer, 2> shadowBatches = {};
     Texture atlas, waves, clouds, blueNoise;
     HeapPool vertexHeaps, structureHeaps;
     NSArray *pinned;

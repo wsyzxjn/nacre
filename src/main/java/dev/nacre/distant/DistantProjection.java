@@ -2,6 +2,7 @@ package dev.nacre.distant;
 
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.longs.LongCollection;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongSet;
 import java.nio.IntBuffer;
 import net.minecraft.core.SectionPos;
@@ -58,9 +59,29 @@ public final class DistantProjection {
         /** Sodium may reuse a section tree built up to two sections away on each horizontal axis. */
         static final float TREE_SLACK = 48f;
 
+        private final LongSet resident = new LongOpenHashSet();
+        private final LongSet empty = new LongOpenHashSet();
+        private final LongArrayList lastHidden = new LongArrayList();
+        private final IntBuffer lastVisibility = IntBuffer.allocate(64 * 64);
+        private Vec3 lastEye;
+        private float lastRange, lastReach;
         private LongArrayList previous = new LongArrayList();
         private LongArrayList current = new LongArrayList();
         private SectionMask mask;
+
+        public void setResident(long key, boolean present) {
+            if (present ? resident.add(key) : resident.remove(key)) lastEye = null;
+        }
+
+        public void setEmpty(long key, boolean air) {
+            if (air ? empty.add(key) : empty.remove(key)) mask = null;
+        }
+
+        public void clear() {
+            resident.clear();
+            empty.clear();
+            mask = null;
+        }
 
         /**
          * Collects the sections near terrain accounts for. An uploaded section that is not drawn is merely hidden when
@@ -68,8 +89,17 @@ public final class DistantProjection {
          *
          * @param hidden sections without a mesh because Sodium's search never reached them
          */
-        public SectionMask update(LongCollection resident, LongCollection empty, LongCollection hidden,
-                                  IntBuffer visibility, Vec3 eye, float range, float reach) {
+        public SectionMask update(LongArrayList hidden, IntBuffer visibility, Vec3 eye, float range, float reach) {
+            // Sodium finalizes its render lists even when it did not update them.
+            // Both input buffers are filled in place, so compare their contents.
+            if (mask != null && eye.equals(lastEye) && range == lastRange && reach == lastReach
+                    && lastVisibility.equals(visibility) && lastHidden.equals(hidden)) return mask;
+            lastEye = eye;
+            lastRange = range;
+            lastReach = reach;
+            lastVisibility.put(0, visibility, 0, lastVisibility.capacity());
+            lastHidden.clear();
+            lastHidden.addAll(hidden);
             current.clear();
             double inner = Math.max(0f, reach - TREE_SLACK);
             var sections = resident.iterator();
@@ -86,9 +116,13 @@ public final class DistantProjection {
                 if (settled(key, visibility.get(visibilityIndex(SectionPos.x(key), SectionPos.z(key))), eye, inner))
                     current.add(key);
             }
-            current.addAll(empty);
             if (mask == null || !current.equals(previous)) {
+                // Empty sections are independent of the camera. Append them
+                // only for a rebuild, outside the per-frame comparison.
+                int count = current.size();
+                current.addAll(empty);
                 mask = buildSectionMask(current);
+                current.size(count);
                 LongArrayList swap = previous;
                 previous = current;
                 current = swap;

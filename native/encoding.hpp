@@ -6,7 +6,9 @@ static NacreSlot *flight;
 struct Recording {
     void *host;
     Command command;
-    explicit Recording(jlong context) : host(reinterpret_cast<void *>(context)), command(nacre_world(host)) {
+    bool resumeMain;
+    explicit Recording(jlong context, bool resume = false)
+        : host(reinterpret_cast<void *>(context)), command(nacre_world(host, resume)), resumeMain(resume) {
         if (!command) throw std::runtime_error("Nacre needs a Metal 4 command buffer outside a pass");
         flight = nacre_slot();
     }

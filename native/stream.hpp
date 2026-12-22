@@ -29,7 +29,7 @@ struct RasterBatch {
             uint material = (vertex.light >> 19) & 31;
             moving |= material == 2 || material == 4 || material == 6;
         }
-        movement = moving ? 64.f : 0.f;
+        movement = moving ? float(Landscape::windRange) : 0.f;
         int padding = moving ? 4 : 0;
         for (uint axis = 0; axis < 3; ++axis) {
             low[axis] = int(minimum[axis]) - padding;
@@ -63,6 +63,9 @@ static constexpr uint rayLight(uint packed, bool translucent) {
 static_assert(rayLight(0xffabcdefu, false) == rayLight(0x00abcdefu, false));
 static_assert(rayLight(0xfeabcdefu, true) == 0x01abcdefu);
 
+using BatchLayers = std::array<vector<uint64_t>, 2>;
+using SectionVisibility = std::array<uint, 64 * 64>;
+
 struct RawMesh {
     std::array<Quads, 3> layers;
     std::array<std::array<FaceRange, 7>, 2> segments = {};
@@ -76,6 +79,13 @@ struct RawMesh {
     vector<simd_float3> quadCenters;
     bool dirty = true;
     bool waterOnly = true;
+
+    void appendBatches(BatchLayers &layers) const {
+        uint batch = 0;
+        for (uint layer = 0; layer < layers.size(); ++layer)
+            while (batch < ends[layer])
+                layers[layer].push_back(raster + batch++ * sizeof(RasterBatch));
+    }
 
     bool matches(const RawMesh &other) const {
         if (segments != other.segments) return false;
@@ -225,20 +235,28 @@ static id<MTLResidencySet> rasterResidency(const Allocations &allocations) {
 }
 
 struct RasterColumn {
+    // The map keeps its nodes stable. All columns affected by uploads or
+    // removals are rebuilt before either layer is published.
+    struct Section {
+        Origin origin;
+        RawMesh *mesh;
+    };
     id<MTLResidencySet> residency;
-    std::array<vector<uint64_t>, 2> layers;
+    BatchLayers layers;
+    vector<Section> terrain, translucent;
 
-    void rebuild(const std::map<Origin, RawMesh> &sources, int coordinate) {
+    void rebuild(std::map<Origin, RawMesh> &sources, int coordinate) {
         Allocations allocations;
+        terrain.clear();
+        translucent.clear();
         for (auto &layer : layers) layer.clear();
         auto entry = sources.lower_bound({coordinate, INT32_MIN, INT32_MIN});
         for (; entry != sources.end() && entry->first[0] == coordinate; ++entry) {
-            const auto &source = entry->second;
+            auto &source = entry->second;
             allocations.push_back(source.owner);
-            uint batch = 0;
-            for (uint layer = 0; layer < layers.size(); ++layer)
-                while (batch < source.ends[layer])
-                    layers[layer].push_back(source.raster + batch++ * sizeof(RasterBatch));
+            source.appendBatches(layers);
+            if (source.ends[1]) terrain.push_back({entry->first, &source});
+            if (!source.layers[2].empty()) translucent.push_back({entry->first, &source});
         }
         residency = rasterResidency(allocations);
     }
@@ -252,11 +270,16 @@ struct Stream {
     id<MTLResidencySet> sortedResidency = nil;
     NSUInteger rasterBytes = 0;
     vector<Origin> modified, upcoming;
-    vector<Origin> dynamicTranslucent;
+    vector<RasterColumn::Section> translucent;
     Origin sortedCamSection = {INT32_MAX, INT32_MAX, INT32_MAX};
     bool translucentDirty = true, sortedResidencyDirty = false;
     simd_float3 previous = {}, center = {}, forecast = {};
     bool initialized = false;
+    SectionVisibility visibility = {};
+    float visibleY = 0, visibleRange = 0;
+    BatchLayers visibleBatches;
+    struct VisibleSection { float distance; const RawMesh *mesh; };
+    vector<VisibleSection> front;
     static constexpr uint prefetchFaces = 8192;
     static constexpr float radius = 128.f;
 
@@ -304,12 +327,14 @@ struct Stream {
     }
 
     void publishTranslucent(simd_float3 eye) {
+        if (!translucentDirty && initialized && simd_all(eye == previous)) return;
         Origin camSection;
         for (uint axis = 0; axis < 3; ++axis)
             camSection[axis] = int(std::floor(eye[axis] / 16.f)) + (scene.anchor[axis] >> 4);
         if (camSection != sortedCamSection) translucentDirty = true;
-        for (const auto &origin : dynamicTranslucent) {
-            auto &source = sources.at(origin);
+        for (const auto &[origin, mesh] : translucent) {
+            auto &source = *mesh;
+            if (source.quadCenters.empty()) continue;
             auto local = eye - scene.place(origin);
             float distSq = boxDistance({}, local);
             if (source.sortedOwner && distSq > 112.f * 112.f) continue;
@@ -330,11 +355,11 @@ struct Stream {
                 float distSq;
             };
             vector<Entry> ordered;
-            ordered.reserve(sources.size());
+            ordered.reserve(translucent.size());
             size_t totalBatches = 0;
-            for (const auto &[origin, source] : sources) {
+            for (const auto &[origin, mesh] : translucent) {
+                auto &source = *mesh;
                 uint count = source.sortedOwner ? source.sortedBatches : (source.ends[2] - source.ends[1]);
-                if (!count) continue;
                 int secX = origin[0] >> 4, secY = origin[1] >> 4, secZ = origin[2] >> 4;
                 int l1 = std::abs(secX - camSection[0]) + std::abs(secY - camSection[1]) + std::abs(secZ - camSection[2]);
                 ordered.push_back({origin, &source, l1, simd_distance_squared(scene.place(origin) + 8.f, eye)});
@@ -370,29 +395,32 @@ struct Stream {
         if (sortedResidencyDirty) {
             hold(sortedResidency);
             Allocations allocations;
-            allocations.reserve(dynamicTranslucent.size());
-            for (const auto &origin : dynamicTranslucent) {
-                const auto &source = sources.at(origin);
-                if (source.sortedOwner) allocations.push_back(source.sortedOwner);
-            }
+            allocations.reserve(translucent.size());
+            for (const auto &entry : translucent)
+                if (entry.mesh->sortedOwner) allocations.push_back(entry.mesh->sortedOwner);
             sortedResidency = rasterResidency(allocations);
             sortedResidencyDirty = false;
         }
     }
 
-    void publishRaster(simd_float3 eye) {
-        if (!modified.empty()) {
+    // Only the main view obeys Sodium's visibility mask. Keep the original
+    // complete lists for shadows, and leave transparency sorting independent.
+    bool publishRaster(simd_float3 eye, const SectionVisibility &mask, float range) {
+        bool changed = !modified.empty();
+        if (changed) {
             for (const auto &origin : modified) columns[origin[0]].residency = nil;
             std::array<size_t, 2> counts = {};
             rasterBytes = 0;
+            translucent.clear();
             for (auto &[coordinate, column] : columns) {
                 if (!column.residency) column.rebuild(sources, coordinate);
                 rasterBytes += column.residency.allocatedSize;
+                translucent.insert(translucent.end(), column.translucent.begin(), column.translucent.end());
                 for (uint layer = 0; layer < 2; ++layer) counts[layer] += column.layers[layer].size();
             }
             std::erase_if(columns, [](const auto &entry) { return !entry.second.residency; });
             for (uint layer = 0; layer < 2; ++layer) {
-                auto &buffer = scene.batches[layer];
+                auto &buffer = scene.shadowBatches[layer];
                 hold(buffer);
                 buffer = counts[layer] ? allocate(counts[layer] * sizeof(uint64_t), true) : nil;
                 if (!buffer) continue;
@@ -402,13 +430,38 @@ struct Stream {
                     output = std::copy(source.begin(), source.end(), output);
                 }
             }
-            dynamicTranslucent.clear();
-            for (const auto &[origin, source] : sources)
-                if (!source.quadCenters.empty()) dynamicTranslucent.push_back(origin);
             translucentDirty = true;
             sortedResidencyDirty = true;
         }
+        bool refresh = changed || visibleY != eye.y || visibleRange != range || visibility != mask;
+        if (refresh) {
+            visibility = mask;
+            visibleY = eye.y;
+            visibleRange = range;
+            for (auto &layer : visibleBatches) layer.clear();
+            front.clear();
+            for (const auto &[coordinate, column] : columns) {
+                for (const auto &[origin, mesh] : column.terrain) {
+                    // WorldAnchor is a multiple of the 64-section mask on both axes.
+                    uint x = (uint(origin[0]) >> 4) & 63u, z = (uint(origin[2]) >> 4) & 63u;
+                    uint bit = 1u << ((uint(origin[1]) >> 4) & 31u);
+                    if ((mask[x + z * 64] & bit) || eye.y - float(origin[1]) >= range)
+                        front.push_back({simd_distance_squared(scene.place(origin) + 8.f, eye), mesh});
+                }
+            }
+            // As with the distant bricks, submit occluders first. Break
+            // distance ties in the original order and keep shadows independent.
+            std::stable_sort(front.begin(), front.end(), [](const auto &a, const auto &b) {
+                return a.distance < b.distance;
+            });
+            for (const auto &section : front) section.mesh->appendBatches(visibleBatches);
+            for (uint layer = 0; layer < visibleBatches.size(); ++layer) {
+                const auto &list = visibleBatches[layer];
+                scene.batches[layer] = list.empty() ? nil : upload(list);
+            }
+        }
         publishTranslucent(eye);
+        return refresh;
     }
 
     void useRaster(Command command) const {

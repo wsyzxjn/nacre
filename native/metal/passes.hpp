@@ -484,9 +484,11 @@ void ENTRY(indirect)(JNIEnv* env, jclass, jint topology, jboolean indexed, jlong
     });
 }
 
-id<MTL4CommandBuffer> nacre_world(void* host) {
+id<MTL4CommandBuffer> nacre_world(void* host, bool resumeMain) {
     require(host == gpu.get() && !gpu->passes->recording, "World drawing requires the active device outside a pass");
-    gpu->outside();
+    // A cached distant image goes straight into the main pass. Let PassState
+    // match its attachments before deciding whether the parked pass must end.
+    if (!resumeMain) gpu->outside();
     return gpu->commands();
 }
 
@@ -494,9 +496,10 @@ id<MTL4RenderCommandEncoder> nacre_main(void*, id<MTLTexture> color, id<MTLTextu
                                       id<MTLTexture> geometry, id<MTLTexture> albedo, id<MTLTexture> receiver) {
     Targets targets;
     targets.colors[0] = Surface(color, load ? MTLLoadActionLoad : MTLLoadActionDontCare);
-    targets.colors[1] = Surface(geometry, MTLLoadActionClear);
-    targets.colors[2] = Surface(albedo, MTLLoadActionClear);
-    targets.colors[3] = Surface(receiver, MTLLoadActionClear);
+    auto guides = load ? MTLLoadActionLoad : MTLLoadActionClear;
+    targets.colors[1] = Surface(geometry, guides);
+    targets.colors[2] = Surface(albedo, guides);
+    targets.colors[3] = Surface(receiver, guides);
     targets.depth = Surface(depth, loadDepth ? MTLLoadActionLoad : MTLLoadActionClear);
     targets.depth.aspects = 2;
     return gpu->passes->start(targets, MTLScissorRect{0,0,color.width,color.height}, @"Nacre world", true);

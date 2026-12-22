@@ -124,11 +124,18 @@ struct Radiance {
                const LocalLights &sources, uint quality, Texture color, Texture depth, Texture shadows, Texture lightmap,
                Pipeline state, id<MTLIntersectionFunctionTable> table, id<MTLIntersectionFunctionTable> mirrors, float range, const Models *actors,
                bool refresh, bool shadowDrawn, const LightField &field, const Guides &guides, const Motion &motion) {
-        constexpr uint scales[] = {5, 4, 3, 2};
-        uint scale = scales[quality];
+        constexpr float scales[] = {5, 4, 3, 2};
+        // Authored surface maps can put a sharp highlight on a single texel.
+        // Keep both the denser grid and the original reflection cadence there.
+        bool mapped = environment.surface.x != 0;
+        float scale = scales[quality];
         if (photo) scale = 1;
-        else if (environment.surface.y & pathMode) scale = std::max(scale, 3u);
-        uint width = (depth.width + scale - 1) / scale, height = (depth.height + scale - 1) / scale;
+        else if (environment.surface.y & pathMode) scale = std::max(scale, 3.f);
+        else if (svgfStep1 && !mapped && quality == 3) {
+            // Keep 480 rows where possible, without going above half resolution.
+            scale = std::clamp(float(depth.height) / 480.f, 2.f, 3.f);
+        }
+        uint width = uint(std::ceil(depth.width / scale)), height = uint(std::ceil(depth.height / scale));
         if (local.width != width || local.height != height) {
             samples = target(sampleFormat, width, height);
             if (sampleFormat == MTLPixelFormatRGBA16Float && !denoiser)
@@ -159,11 +166,16 @@ struct Radiance {
         bool reuse = valid && underwater == wet && simd_length_squared(shift) < 16.f &&
                      simd_dot(sun, environment.sun.xyz) > 0.999f;
         uint allowance = quality < 2 ? (shadowDrawn || refresh ? 2u : 1u) : uint(quality == 2 && refresh);
+        // Share the same 20 ms limit across tiers. Only a fixed camera with
+        // settled lighting can carry an extra frame through a terrain refresh.
+        if (quality >= 2 && !mapped && sequence > 6 && !reactiveFrames && view.sameCamera(last))
+            allowance = shadowDrawn || refresh ? 2u : 1u;
         bool sameLights = sources.count == lastLights.count &&
                          !memcmp(sources.sources, lastLights.sources, sources.count * sizeof(LocalLights::Source));
         auto lamps = field.reaching(sources);
         bool sameLamps = lamps.count == lastLamps.count &&
                          !memcmp(lamps.sources, lastLamps.sources, lamps.count * sizeof(LocalLights::Source));
+        bool movingLamp = !sameLamps && !lamps.movedFrom(lastLamps, 0.5f);
         lastLamps = lamps;
         bool fieldChanged = lastFieldVersion != field.revisions;
         lastFieldVersion = field.revisions;
@@ -194,7 +206,7 @@ struct Radiance {
         frame.previous = last.clip;
         frame.offset = simd_make_float4(shift, float(reuse));
         frame.sampling = {1.f / depth.width, 1.f / depth.height, float(sequence & 255u), range};
-        frame.progress.y = fieldFrames > 0u ? 2u : reactiveFrames > 0u ? 1u : 0u;
+        frame.progress.y = fieldFrames ? 2u : movingLamp && sameMoon ? 3u : reactiveFrames ? 1u : 0u;
         frame.progress.z = svgfReady ? 1u : 0u;
         frame.progress.w = driftFrames > 0u ? 1u : 0u;
         bool filter = seed && !reuse && environment.settings.y > 0.f && environment.sunlight.w > 0.01f;
