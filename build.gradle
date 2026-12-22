@@ -1,0 +1,130 @@
+plugins {
+    id 'net.fabricmc.fabric-loom' version '1.20.1'
+}
+
+group = 'dev.nacre'
+version = new groovy.json.JsonSlurper().parse(file('native/game/fabric.mod.json')).version
+java.toolchain.languageVersion = JavaLanguageVersion.of(25)
+repositories {
+    mavenCentral()
+    exclusiveContent {
+        forRepository {
+            maven {
+                name = 'Modrinth'
+                url = 'https://api.modrinth.com/maven'
+            }
+        }
+        filter {
+            includeGroup 'maven.modrinth'
+        }
+    }
+}
+def localProps = new Properties()
+def localPropsFile = file('local.properties')
+if (localPropsFile.isFile()) {
+    localPropsFile.withInputStream { localProps.load(it) }
+}
+def modsPath = providers.gradleProperty('targetMods')
+    .orElse(providers.environmentVariable('NACRE_MODS_DIR'))
+    .orNull ?: localProps.getProperty('targetMods') ?: 'libs'
+def mods = file(modsPath)
+def localSodium = new File(mods, 'sodium-fabric-0.9.4+mc26.4.jar')
+sourceSets.main.java.srcDir 'native/game'
+loom.accessWidenerPath = file('src/main/resources/nacre.accesswidener')
+def bridgeHeaders = layout.buildDirectory.dir('generated/metal')
+compileJava.options.headerOutputDirectory = bridgeHeaders
+dependencies {
+    minecraft 'com.mojang:minecraft:26.4'
+    implementation 'net.fabricmc:fabric-loader:0.20.1'
+    compileOnly(localSodium.isFile() ? files(localSodium) : 'maven.modrinth:sodium:mc26.4-0.9.4-fabric')
+    testImplementation platform('org.junit:junit-bom:5.13.4')
+    testImplementation 'org.junit.jupiter:junit-jupiter'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+test {
+    dependsOn 'worldShaders', 'compileShaderCheck'
+    useJUnitPlatform()
+    systemProperty 'nacre.driver', layout.buildDirectory.file('metal/libnacre.dylib').get().asFile.absolutePath
+    systemProperty 'java.io.tmpdir', temporaryDir.absolutePath
+    systemProperty 'nacre.shader.checker', layout.buildDirectory.file('metal/shader-check').get().asFile.absolutePath
+    systemProperty 'nacre.shader.host', file('native/metal/host.metal').absolutePath
+    systemProperty 'nacre.shader.source', layout.buildDirectory.file('shaders/terrain.metal').get().asFile.absolutePath
+}
+
+def nativeDir = file('native/metal')
+def world = layout.buildDirectory.file('metal/terrain.o')
+def library = layout.buildDirectory.file('metal/libnacre.dylib')
+def shaderCheck = layout.buildDirectory.file('metal/shader-check')
+def headers = new File(System.getProperty('java.home'), 'include')
+tasks.register('buildWorld', Exec) {
+    inputs.files 'native/features.h', 'native/metal/world.h', 'native/metal/jni.hpp'
+    inputs.files(fileTree('native') { include 'terrain.mm', '*.hpp', 'game/*.hpp' })
+    outputs.file world
+    doFirst { world.get().asFile.parentFile.mkdirs() }
+    commandLine 'clang++', '-std=c++20', '-fobjc-arc', '-O2', '-arch', 'arm64', '-mmacosx-version-min=26.0',
+        '-Wall', '-Wextra', '-I', headers, '-I', new File(headers, 'darwin'),
+        '-c', 'native/terrain.mm', '-o', world.get().asFile
+}
+tasks.register('buildNative', Exec) {
+    dependsOn 'buildWorld', 'compileJava'
+    inputs.file world
+    inputs.dir bridgeHeaders
+    inputs.dir nativeDir
+    outputs.file library
+    doFirst { library.get().asFile.parentFile.mkdirs() }
+    commandLine 'clang++', '-std=c++20', '-dynamiclib', '-fobjc-arc', '-O2', '-arch', 'arm64',
+        '-install_name', '@rpath/libnacre.dylib', '-mmacosx-version-min=26.0', '-Wall', '-Werror',
+        '-framework', 'Metal', '-framework', 'MetalFX', '-framework', 'QuartzCore',
+        '-framework', 'Foundation', '-framework', 'AppKit', '-framework', 'IOSurface',
+        '-framework', 'MetalKit',
+        '-I', headers, '-I', new File(headers, 'darwin'), '-I', bridgeHeaders.get().asFile,
+        '-o', library.get().asFile, 'native/metal/backend.mm', world.get().asFile
+}
+tasks.register('compileShaderCheck', Exec) {
+    inputs.files 'src/test/native/shader_check.mm', 'native/features.h'
+    outputs.file shaderCheck
+    doFirst { shaderCheck.get().asFile.parentFile.mkdirs() }
+    commandLine 'clang++', '-std=c++20', '-fobjc-arc', '-O2', '-arch', 'arm64', '-mmacosx-version-min=26.0',
+        '-Wall', '-Wextra', '-Werror', '-I', 'native', '-framework', 'Foundation', '-framework', 'Metal',
+        'src/test/native/shader_check.mm', '-o', shaderCheck.get().asFile
+}
+def shader = layout.buildDirectory.file('shaders/terrain.metal')
+tasks.register('worldShaders') {
+    def inputsMSL = files('native/features.h', 'native/terrain.metal', 'native/post.metal', 'native/atmosphere.metal', 'native/distant.metal')
+    inputs.files inputsMSL
+    outputs.file shader
+    doLast {
+        def target = shader.get().asFile
+        target.parentFile.mkdirs()
+        target.text = inputsMSL.collect { it.getText('UTF-8') }.join('\n')
+    }
+}
+processResources {
+    dependsOn 'buildNative', 'worldShaders'
+    from(library) { into 'natives' }
+    from('native/metal/host.metal') { into 'assets/nacre' }
+    from(shader) { into 'assets/nacre' }
+    from('native/game') { include '*.json' }
+}
+jar {
+    from('LICENSE')
+    from('NOTICE')
+    includeEmptyDirs = false
+    preserveFileTimestamps = false
+    reproducibleFileOrder = true
+    doLast {
+        new java.util.zip.ZipFile(archiveFile.get().asFile).withCloseable { archive ->
+            def files = archive.entries().collect { it.name }
+            assert files.findAll { it.endsWith('.dylib') } == ['natives/libnacre.dylib']
+            assert files.count('fabric.mod.json') == 1
+            assert files.findAll { it.endsWith('.class') }.every { it.startsWith('dev/nacre/') }
+            def metadata = new groovy.json.JsonSlurper().parse(archive.getInputStream(archive.getEntry('fabric.mod.json')))
+            assert metadata.id == 'nacre'
+            assert metadata.depends.keySet() == ['fabricloader', 'minecraft', 'java', 'sodium'].toSet()
+            assert files.containsAll(metadata.mixins + [metadata.accessWidener, 'LICENSE', 'NOTICE', 'assets/nacre/host.metal',
+                'dev/nacre/MetalWorld.class', 'dev/nacre/metal/Bridge.class',
+                'assets/nacre/terrain.metal', 'META-INF/licenses/nacre/LICENSE', 'META-INF/licenses/nacre/LICENSE-APACHE',
+                'META-INF/licenses/nacre/NOTICE'])
+        }
+    }
+}

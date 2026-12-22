@@ -1,0 +1,13 @@
+accessWidener v2 official
+
+accessible field net/minecraft/client/renderer/texture/TextureAtlas texturesByName Ljava/util/Map;
+accessible field net/minecraft/client/renderer/texture/SpriteContents originalImage Lcom/mojang/blaze3d/platform/NativeImage;
+accessible method net/minecraft/client/multiplayer/ClientLevel getSkyFlashTime ()I
+accessible field net/minecraft/server/MinecraftServer storageSource Lnet/minecraft/world/level/storage/LevelStorageSource$LevelStorageAccess;
+
+# Preserve RenderTarget identity when rendering at a different resolution.
+accessible field com/mojang/blaze3d/pipeline/RenderTarget colorTexture Lcom/mojang/renderpearl/api/textures/GpuTexture;
+accessible field com/mojang/blaze3d/pipeline/RenderTarget colorTextureView Lcom/mojang/renderpearl/api/textures/GpuTextureView;
+accessible field com/mojang/blaze3d/pipeline/RenderTarget depthTexture Lcom/mojang/renderpearl/api/textures/GpuTexture;
+accessible field com/mojang/blaze3d/pipeline/RenderTarget depthTextureView Lcom/mojang/renderpearl/api/textures/GpuTextureView;
+accessible field net/minecraft/client/renderer/LevelRenderer entityOutlineTarget Lcom/mojang/blaze3d/pipeline/RenderTarget;

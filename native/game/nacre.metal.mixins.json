@@ -1,0 +1,9 @@
+{
+  "required": true,
+  "package": "dev.nacre.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "client": ["Libraries", "Host", "IndirectLayout", "Upload", "Unload", "Terrain", "Visibility", "WaterFog", "WorldPass",
+             "BlockMaterialMixin", "FluidMaterialMixin", "MovingBlockMixin", "LightExtraction", "EntityGeometry", "ItemGlow",
+             "DistantChunkHook", "DistantBlockHook"],
+  "injectors": {"defaultRequire": 1}
+}

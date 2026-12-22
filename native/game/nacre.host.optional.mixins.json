@@ -1,0 +1,9 @@
+{
+  "required": false,
+  "package": "dev.nacre.mixin",
+  "plugin": "dev.nacre.metal.WorkerHooks",
+  "compatibilityLevel": "JAVA_25",
+  "client": ["LimitHook", "ChunkLoadHook", "SoundPriority",
+             "ModelCallbacks", "PaletteScope", "FluidContext", "FluidScope", "ArenaBudget"],
+  "injectors": {"defaultRequire": 0}
+}

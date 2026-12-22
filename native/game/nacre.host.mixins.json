@@ -1,0 +1,7 @@
+{
+  "required": true,
+  "package": "dev.nacre.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "client": ["RenderHooks", "ProjectionHook", "CoverageHook", "VisualShortcut", "EntryRegistration", "EntryVisibility"],
+  "injectors": {"defaultRequire": 1}
+}

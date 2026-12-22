@@ -1,0 +1,174 @@
+package dev.nacre.distant;
+
+import it.unimi.dsi.fastutil.longs.LongArrayList;
+import it.unimi.dsi.fastutil.longs.LongCollection;
+import it.unimi.dsi.fastutil.longs.LongSet;
+import java.nio.IntBuffer;
+import net.minecraft.core.SectionPos;
+import net.minecraft.world.phys.Vec3;
+import org.joml.FrustumIntersection;
+import org.joml.Matrix4f;
+import org.joml.Matrix4fc;
+
+public final class DistantProjection {
+    public static final float NEAR_PLANE = 12f;
+    public static final float MIN_FAR_PLANE = 16384f;
+
+    /**
+     * Builds a reverse-Z distant projection matrix sharing exact FOV, aspect ratio, and TAA/MetalFX jitter
+     * with the main world projection matrix.
+     */
+    public static Matrix4f distantProjection(Matrix4fc mainProjection, float rangeBlocks, Matrix4f out) {
+        out.set(mainProjection);
+        float near = NEAR_PLANE;
+        float far = Math.max(MIN_FAR_PLANE, rangeBlocks * 4f);
+        out.m22(near / (far - near));
+        out.m32((far * near) / (far - near));
+        out.m23(-1f);
+        out.m33(0f);
+        return out;
+    }
+
+    /**
+     * Computes mainProjection * inverse(distantProjection) to remap distant reverse-Z depth to main depth.
+     */
+    public static Matrix4f depthTransform(Matrix4fc mainProjection, Matrix4fc distantProjection, Matrix4f out) {
+        return new Matrix4f(mainProjection).mul(new Matrix4f(distantProjection).invert(), out);
+    }
+
+    /**
+     * Computes clamped screen-space focal length in pixels for projection-aware LOD subdivision.
+     * Scales cleanly across window resolutions, half-res vs direct rendering, FOV, and spyglass zoom.
+     */
+    public static float focalPixels(Matrix4fc mainProjection, int renderWidth, int renderHeight) {
+        float m00 = Math.abs(mainProjection.m00());
+        float m11 = Math.abs(mainProjection.m11());
+        if (!Float.isFinite(m00) || !Float.isFinite(m11) || m11 < 0.25f || renderWidth <= 0 || renderHeight <= 0) {
+            return 514f;
+        }
+        float focal = 0.5f * Math.max(m00 * renderWidth, m11 * renderHeight);
+        return Math.max(384f, Math.min(920f, focal));
+    }
+
+    public static int visibilityIndex(int column, int row) {
+        return (column & 63) + (row & 63) * 64;
+    }
+
+    public static final class Coverage {
+        /** Sodium may reuse a section tree built up to two sections away on each horizontal axis. */
+        static final float TREE_SLACK = 48f;
+
+        private LongArrayList previous = new LongArrayList();
+        private LongArrayList current = new LongArrayList();
+        private SectionMask mask;
+
+        /**
+         * Collects the sections near terrain accounts for. An uploaded section that is not drawn is merely hidden when
+         * its column is well inside Sodium's search distance or has another section in view.
+         *
+         * @param hidden sections without a mesh because Sodium's search never reached them
+         */
+        public SectionMask update(LongCollection resident, LongCollection empty, LongCollection hidden,
+                                  IntBuffer visibility, Vec3 eye, float range, float reach) {
+            current.clear();
+            double inner = Math.max(0f, reach - TREE_SLACK);
+            var sections = resident.iterator();
+            while (sections.hasNext()) {
+                long key = sections.nextLong();
+                int column = SectionPos.x(key), row = SectionPos.z(key), height = SectionPos.y(key);
+                int bits = visibility.get(visibilityIndex(column, row));
+                if ((bits & (1 << (height & 31))) != 0 || eye.y - height * 16 >= range || settled(key, bits, eye, inner))
+                    current.add(key);
+            }
+            var unreached = hidden.iterator();
+            while (unreached.hasNext()) {
+                long key = unreached.nextLong();
+                if (settled(key, visibility.get(visibilityIndex(SectionPos.x(key), SectionPos.z(key))), eye, inner))
+                    current.add(key);
+            }
+            current.addAll(empty);
+            if (mask == null || !current.equals(previous)) {
+                mask = buildSectionMask(current);
+                LongArrayList swap = previous;
+                previous = current;
+                current = swap;
+            }
+            return mask;
+        }
+
+        private static boolean settled(long key, int columnBits, Vec3 eye, double inner) {
+            if (outside(eye.y, SectionPos.y(key)) >= inner) return false;
+            double dx = outside(eye.x, SectionPos.x(key)), dz = outside(eye.z, SectionPos.z(key));
+            return columnBits != 0 || dx * dx + dz * dz < inner * inner;
+        }
+
+        private static double outside(double eye, int section) {
+            double start = section * 16.0;
+            return Math.max(0.0, Math.max(start - eye, eye - start - 16.0));
+        }
+    }
+
+    // Each texture row is one horizontal strip of a single section height, ordered by Y then Z.
+    public record SectionMask(int minX, int minY, int minZ, int width, int height, int depth, byte[] flags) {
+        public boolean isFullyInterior(int x, int y, int z, int size) {
+            int x0 = x - minX, y0 = y - minY, z0 = z - minZ;
+            if (x0 < 0 || y0 < 0 || z0 < 0 || x0 + size > width || y0 + size > height || z0 + size > depth)
+                return false;
+            for (int dy = 0; dy < size; ++dy) {
+                for (int dz = 0; dz < size; ++dz) {
+                    int row = ((y0 + dy) * depth + z0 + dz) * width + x0;
+                    for (int dx = 0; dx < size; ++dx) {
+                        if (flags[row + dx] != 1) return false;
+                    }
+                }
+            }
+            return true;
+        }
+    }
+
+    /**
+     * Camera-relative frustum of a reverse-Z clip matrix (clip = proj * viewRotation), widened by (padX, padY) to
+     * include half-resolution overscan and reprojection guard margins. Its far plane lies beyond the real one.
+     */
+    public static FrustumIntersection frustum(Matrix4fc clip, float padX, float padY) {
+        return new FrustumIntersection(new Matrix4f().scaling(1f / padX, 1f / padY, 1f).mul(clip), false);
+    }
+
+    public static SectionMask buildSectionMask(LongCollection drawn) {
+        if (drawn.isEmpty()) return new SectionMask(0, 0, 0, 1, 1, 1, new byte[1]);
+        int minX = Integer.MAX_VALUE, maxX = Integer.MIN_VALUE;
+        int minY = Integer.MAX_VALUE, maxY = Integer.MIN_VALUE;
+        int minZ = Integer.MAX_VALUE, maxZ = Integer.MIN_VALUE;
+        var it = drawn.iterator();
+        while (it.hasNext()) {
+            long key = it.nextLong();
+            int x = SectionPos.x(key), y = SectionPos.y(key), z = SectionPos.z(key);
+            minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+            minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+            minZ = Math.min(minZ, z); maxZ = Math.max(maxZ, z);
+        }
+        int width = maxX - minX + 1, height = maxY - minY + 1, depth = maxZ - minZ + 1;
+        if (width > 256 || depth > 256 || height * depth > 16384)
+            return new SectionMask(0, 0, 0, 1, 1, 1, new byte[1]);
+        byte[] flags = new byte[width * height * depth];
+        it = drawn.iterator();
+        while (it.hasNext()) {
+            long key = it.nextLong();
+            int x = SectionPos.x(key) - minX, y = SectionPos.y(key) - minY, z = SectionPos.z(key) - minZ;
+            flags[(y * depth + z) * width + x] = 1;
+        }
+        for (int row = 0; row < height * depth; ++row) {
+            int z = row % depth;
+            for (int x = 0, i = row * width; x < width; ++x, ++i) {
+                if (flags[i] == 0) continue;
+                if (x == 0 || flags[i - 1] == 0) flags[i] |= 2;
+                if (x + 1 == width || flags[i + 1] == 0) flags[i] |= 4;
+                if (z == 0 || flags[i - width] == 0) flags[i] |= 8;
+                if (z + 1 == depth || flags[i + width] == 0) flags[i] |= 16;
+            }
+        }
+        return new SectionMask(minX, minY, minZ, width, height, depth, flags);
+    }
+
+    private DistantProjection() {}
+}

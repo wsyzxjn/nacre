@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "id": "nacre",
+  "version": "0.1.0-beta.1+mc26.4",
+  "name": "Nacre Metal",
+  "environment": "client",
+  "description": "Nacre Metal 4 renderer for Minecraft on Apple Silicon and macOS 26 or later.",
+  "authors": ["Amatsuka"],
+  "contributors": ["TheCMK (Mellow)"],
+  "contact": {
+    "homepage": "https://github.com/wsyzxjn/nacre",
+    "sources": "https://github.com/wsyzxjn/nacre",
+    "issues": "https://github.com/wsyzxjn/nacre/issues"
+  },
+  "license": "Apache-2.0",
+  "icon": "assets/nacre/icon.png",
+  "accessWidener": "nacre.accesswidener",
+  "entrypoints": {"sodium:config_api_user": ["dev.nacre.metal.VideoPage"]},
+  "mixins": ["nacre.host.mixins.json", "nacre.host.optional.mixins.json", "nacre.metal.mixins.json"],
+  "depends": {
+    "fabricloader": "0.20.1",
+    "minecraft": "26.4",
+    "java": ">=25",
+    "sodium": "0.9.4+mc26.4"
+  },
+  "breaks": {"iris": "*", "puremetal": "*", "nvidium": "*", "distanthorizons": "*", "voxy": "*"}
+}

@@ -1,0 +1,2368 @@
+#include <metal_stdlib>
+#include <metal_raytracing>
+using namespace metal;
+using namespace metal::raytracing;
+
+constant uint quality [[function_constant(5)]];
+constant bool customTexture [[function_constant(6)]];
+struct Appearance {
+    float4 sky, lighting, water, color, material, effects;
+};
+struct View {
+    float4x4 clip;
+    float4x4 inverse;
+    float4 eyeTime;
+};
+struct Environment {
+    float4 sun, haze;
+    float4x4 light;
+    float4 settings;
+    Appearance look;
+    float4 sunlight, skyFactors;
+    float4 clouds, cloudWhite;
+    float2 cloudSlope;
+    float cloudDistance, localRange;
+    uint4 surface;
+    float4 fieldOrigin;
+    float4 weather;
+    float4x4 mountain;
+    float3 glassLow, glassHigh;
+    float waterLevel;
+    texture2d<half> skyView;
+    texture3d<half> aerialView;
+    float4 climate, waterTint, moonlight;
+};
+struct Vertex { packed_float3 position; uint tint, uv, light; };
+struct Batch {
+    packed_float3 origin;
+    uint facing;
+    packed_short3 low, high;
+    float movement;
+    uint2 span;
+    device const uint *words;
+};
+struct Geometry { device const Vertex *layer[2]; };
+
+kernel void coverage(texture2d<half, access::read> atlas [[texture(0)]], device uint *mask [[buffer(0)]],
+                     uint index [[thread_position_in_grid]]) {
+    uint width = atlas.get_width(), height = atlas.get_height();
+    if (!index) {
+        mask[0] = width;
+        mask[1] = height;
+    }
+    uint bits = 0;
+    for (uint lane = 0; lane < 32; ++lane) {
+        uint address = index * 32 + lane;
+        if (address < width * height)
+            bits |= uint(atlas.read(uint2(address % width, address / width)).a >= 0.5h) << lane;
+    }
+    mask[index + 2] = bits;
+}
+struct Pixel {
+    float4 clip [[position, invariant]];
+    float3 world;
+    float2 uv;
+    half3 tint;
+    uint2 uvBounds [[flat]];
+    uint material [[flat]];
+    half skylight;
+    half blocklight;
+    half transmission;
+    half3 smoothNormal;
+};
+struct Surface { float2 uv; half3 tint; half2 lightUV; };
+struct Hit { float distance; half3 color; half opacity; half2 lightUV; };
+constant uint translucentRay = 1u << 24;
+struct LocalSource { float4 position, color; };
+struct LocalLights {
+    uint count, fogMask;
+    LocalSource sources[8];
+};
+constant uint effects [[function_constant(7)]];
+constant bool useModels [[function_constant(8)]];
+inline bool grass(uint material) {
+    return material == 4 || material == 6;
+}
+using Table = intersection_function_table<triangle_data, instancing>;
+using ModelTable = intersection_function_table<triangle_data>;
+inline Surface interpolate(device const Vertex *vertices, uint primitive, float2 barycentric);
+inline Hit hardwareTrace(ray path, instance_acceleration_structure scene,
+                         device const Geometry *bases, texture2d<half> atlas, Table table);
+using Terrain = metal::mesh<Pixel, void, 128, 64, topology::triangle>;
+constant uint corners[6] = {0, 1, 2, 2, 3, 0};
+constexpr sampler texel(coord::normalized, address::clamp_to_edge, filter::nearest);
+constexpr sampler repeatLinear(coord::normalized, address::repeat, filter::linear);
+constexpr sampler lightSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+
+inline Surface unpack(Vertex entry) {
+    float2 coords = float2((uint2(entry.uv) >> uint2(0, 16)) & 32767) / 32768.f;
+    half3 color = half3((uint3(entry.tint) >> uint3(0, 8, 16)) & 255) / 255.h;
+    half2 lightUV = half2((uint2(entry.light) >> uint2(0, 8)) & 255) / 256.h;
+    return {coords, color, lightUV};
+}
+
+constant bool solidCaster [[function_constant(9)]];
+
+inline bool visible(Batch batch, constant View &view) {
+    float4x4 rows = transpose(view.clip);
+    float3 low = float3(batch.origin) + float3(batch.low) * (1.f / 32.f);
+    float3 high = float3(batch.origin) + float3(batch.high) * (1.f / 32.f);
+    uint face = batch.facing;
+    if (solidCaster && face < 6 && !batch.movement) {
+        float facing = rows[2][face % 3];
+        if (face < 3 ? facing < 0.f : facing > 0.f) return false;
+    } else if (face < 6 && any(rows[3].xyz != 0.f)) {
+        uint axis = face % 3;
+        float camera = view.eyeTime[axis];
+        if (face < 3 ? camera < low[axis] : camera > high[axis]) {
+            float3 delta = max(max(low - view.eyeTime.xyz, view.eyeTime.xyz - high), 0.f);
+            if (dot(delta, delta) >= batch.movement * batch.movement) return false;
+        }
+    }
+    float4 planes[] = {rows[3] + rows[0], rows[3] - rows[0], rows[3] + rows[1],
+                       rows[3] - rows[1], rows[2], rows[3] - rows[2]};
+    for (uint plane = 0; plane < 6; ++plane) {
+        float3 point = select(low, high, planes[plane].xyz >= 0.f);
+        if (dot(planes[plane], float4(point - view.eyeTime.xyz, 1)) < -0.001f) return false;
+    }
+    return true;
+}
+
+struct RasterReference {
+    device const Batch *batch;
+};
+
+// Integers keep fast math from folding the anchor into the camera position.
+inline float3 anchored(float3 origin, constant int3 &anchor) {
+    return float3(int3(origin) - anchor);
+}
+
+constant bool useVisibility [[function_constant(4)]];
+
+[[object]] void dispatchTerrain(object_data Batch &draw [[payload]], mesh_grid_properties grid,
+                                uint index [[threadgroup_position_in_grid]], constant View &view [[buffer(0)]],
+                                constant uint *visibility [[buffer(2), function_constant(useVisibility)]],
+                                constant float &range [[buffer(3), function_constant(useVisibility)]],
+                                device const RasterReference *references [[buffer(1)]],
+                                constant int3 &anchor [[buffer(4)]]) {
+    Batch batch = *references[index].batch;
+    batch.origin = anchored(batch.origin, anchor);
+    if (useVisibility) {
+        uint3 section = uint3(int3(floor(float3(batch.origin) / 16.f + 0.5f)));
+        uint bits = visibility[(section.x & 63u) + (section.z & 63u) * 64u];
+        if (!(bits & (1u << (section.y & 31u))) && view.eyeTime.y - (batch.origin.y + 8.f) < range) {
+            grid.set_threadgroups_per_grid(uint3(0, 1, 1));
+            return;
+        }
+    }
+    uint count = visible(batch, view) ? (batch.span.y + 31) / 32 : 0;
+    if (count) draw = batch;
+    grid.set_threadgroups_per_grid(uint3(count, 1, 1));
+}
+
+inline float3 decodePosition(device const uint *packed, float3 origin) {
+    constexpr uint3 shift = uint3(0, 10, 20);
+    uint3 high = (uint3(packed[0]) >> shift) & 1023u;
+    uint3 low = (uint3(packed[1]) >> shift) & 1023u;
+    return origin + float3((high << 10) | low) / 32768.f;
+}
+
+constant bool shadowMesh [[function_constant(3)]];
+constant bool projectClouds = (effects & Feature::cloudShadows) != 0;
+constant bool dynamicLight = (effects & Feature::dynamicLights) != 0;
+constant bool useSurface = (effects & Feature::detailMaterials) != 0;
+constant bool useMaps = (effects & Feature::surfaceMaps) != 0;
+constant bool softShadows = (effects & Feature::softLighting) != 0;
+constant bool blockLights = (effects & Feature::coloredBlocks) != 0;
+constant bool multiBounce = (effects & Feature::bounceVolume) != 0;
+constant bool pathLight = (effects & Feature::pathMode) != 0;
+constant bool cachedBounce = multiBounce && !pathLight;
+constant bool readMedia = multiBounce || blockLights;
+constant bool photo = (effects & Feature::accumulation) != 0;
+constant bool cachedLamps = multiBounce && dynamicLight && !photo;
+constant bool localShadows = (effects & Feature::localShadows) != 0;
+constant bool blockShadowing = (effects & Feature::blockShadows) != 0;
+constant bool writeGuides = (effects & (Feature::metalDenoise | Feature::glossySurfaces)) != 0 || multiBounce || blockShadowing;
+constant bool denoiseRays = (effects & Feature::metalDenoise) != 0;
+struct MovingObject { float4 position, change; };
+struct Motion {
+    uint count;
+    float jitterX, jitterY, inverseTicks;
+    MovingObject objects[32];
+    float4x4 worldToView, viewToClip;
+    float4 weather;
+    float4 climate;
+    float4 waterTint;
+};
+constant bool wakes = (effects & Feature::interactiveWater) != 0;
+constant bool wetSurface = (effects & Feature::wetGround) != 0;
+constant bool glossy = (effects & Feature::glossySurfaces) != 0;
+constant bool refractive = (effects & Feature::waterOptics) != 0;
+constant bool wakeCaustics = refractive && wakes;
+constant bool sampleCells = refractive || blockLights;
+constant bool sampleRoof = refractive || wetSurface;
+constant bool mountainShadows = (effects & Feature::terrainShadows) != 0;
+constant bool atmospheric = (effects & Feature::scatteringSky) != 0;
+constant bool volumetric = (effects & Feature::fogLighting) != 0;
+constant bool stormClouds = (effects & Feature::weatherClouds) != 0;
+constant uint worldEffects = is_function_constant_defined(effects) ? effects : 0u;
+constant bool softWater = (worldEffects & Feature::softWater) != 0;
+constant bool otherWorld = (worldEffects & Feature::otherWorld) != 0;
+inline float cloudLight(float3 point, float skylight, constant Environment &light, texture2d<half> shade);
+
+[[mesh]] void emitTerrain(Terrain output, object_data const Batch &batch [[payload]],
+                          uint group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]],
+                          constant Environment &light [[buffer(5), function_constant(projectClouds)]],
+                          texture2d<half> cloudShade [[texture(8), function_constant(projectClouds)]],
+                          constant View &view [[buffer(0)]]) {
+    uint2 span = batch.span;
+    auto words = batch.words;
+    uint count = min(32u, span.y - group * 32);
+    if (lane == 0) output.set_primitive_count(2 * count);
+    if (lane >= count) return;
+    uint first = 4 * (span.x + group * 32 + lane);
+    uint2 uvBounds = uint2(0);
+    if (!shadowMesh) {
+        uint2 uvLo = uint2(32767u), uvHi = uint2(0u);
+        for (uint k = 0u; k < 4u; ++k) {
+            uint packedUV = words[5 * (first + k) + 3];
+            uint2 c = (uint2(packedUV) >> uint2(0, 16)) & 32767u;
+            uvLo = min(uvLo, c);
+            uvHi = max(uvHi, c);
+        }
+        uvBounds = uint2(uvLo.x | (uvLo.y << 16u), uvHi.x | (uvHi.y << 16u));
+    }
+    float3 cornerPos[4];
+    half3 cornerNormal[4] = {half3(0.h), half3(0.h), half3(0.h), half3(0.h)};
+    for (uint index = 0; index < 4; ++index)
+        cornerPos[index] = decodePosition(words + 5 * (first + index), batch.origin);
+    if (softWater && !shadowMesh) {
+        uint quadMat = (words[5 * first + 4] >> 19) & 31;
+        if (quadMat == 1u || quadMat == 15u) {
+            float3 nA = cross(cornerPos[1] - cornerPos[0], cornerPos[2] - cornerPos[0]);
+            float3 nB = cross(cornerPos[3] - cornerPos[2], cornerPos[0] - cornerPos[2]);
+            float3 nSum = nA + nB;
+            float sumLen2 = dot(nSum, nSum);
+            float3 quadN = sumLen2 > 1.e-10f ? (nSum * rsqrt(sumLen2)) : float3(0.f, 1.f, 0.f);
+            float minY = min(min(cornerPos[0].y, cornerPos[1].y), min(cornerPos[2].y, cornerPos[3].y));
+            float maxY = max(max(cornerPos[0].y, cornerPos[1].y), max(cornerPos[2].y, cornerPos[3].y));
+            float spanY = maxY - minY;
+            bool verticalWall = abs(quadN.y) < 0.25f && spanY > 0.05f;
+            bool slopedTop = !verticalWall && abs(quadN.y) >= 0.25f && spanY > 0.01f;
+            float upSign = quadN.y >= 0.f ? 1.f : -1.f;
+            for (uint index = 0; index < 4; ++index) {
+                float3 eNext = cornerPos[(index + 1u) & 3u] - cornerPos[index];
+                float3 ePrev = cornerPos[(index + 3u) & 3u] - cornerPos[index];
+                float3 cN = cross(eNext, ePrev);
+                float cLen2 = dot(cN, cN);
+                cN = (cLen2 > 1.e-10f && dot(cN, quadN) >= 0.f) ? (cN * rsqrt(cLen2)) : quadN;
+                if (verticalWall) {
+                    float heightT = saturate((cornerPos[index].y - minY) / spanY);
+                    cN = normalize(cN + float3(0.f, mix(0.10f, 0.52f, heightT), 0.f));
+                } else if (slopedTop) {
+                    float heightT = saturate((cornerPos[index].y - minY) / spanY);
+                    cN = normalize(mix(cN, float3(0.f, upSign, 0.f), 0.30f * heightT));
+                }
+                cornerNormal[index] = half3(cN);
+            }
+        }
+    }
+    for (uint index = 0; index < 4; ++index) {
+        auto packed = words + 5 * (first + index);
+        float3 position = cornerPos[index];
+        Vertex entry = {packed_float3(position), packed[2], packed[3], packed[4]};
+        float3 world = entry.position;
+        uint material = (entry.light >> 19) & 31;
+        float3 relative = world - view.eyeTime.xyz;
+        if ((material == 2 || (grass(material) && !shadowMesh)) && dot(relative, relative) < 4096.f) {
+            float fade = 1.f - smoothstep(48.f, 64.f, length(relative));
+            float3 wind = sin(world * 0.64f + view.eyeTime.w * 1.35f);
+            float strength = 0.55f;
+            if (grass(material)) {
+                auto opposite = words + 5 * (first + (index ^ 2));
+                float height = saturate(world.y - decodePosition(opposite, batch.origin).y);
+                strength = 0.5f * (height + float(material == 6));
+            }
+            world.xz += wind.xy * wind.z * (0.12f * strength * fade);
+        }
+        float4 clip = view.clip * float4(world - view.eyeTime.xyz, 1);
+        Pixel pixel = {};
+        pixel.clip = clip;
+        Surface surface = unpack(entry);
+        pixel.uv = surface.uv;
+        pixel.uvBounds = uvBounds;
+        pixel.material = grass(material) ? 4u : material;
+        if (!shadowMesh) {
+            pixel.world = world;
+            pixel.tint = surface.tint;
+            pixel.skylight = half((entry.light >> 8) & 255) / 248.h;
+            pixel.blocklight = saturate((half(entry.light & 255) - 8.h) / 240.h);
+            if (projectClouds) pixel.transmission = half(cloudLight(world, float(pixel.skylight), light, cloudShade));
+            if (softWater) pixel.smoothNormal = cornerNormal[index];
+        }
+        output.set_vertex(lane * 4 + index, pixel);
+    }
+    for (uint index = 0; index < 6; ++index) output.set_index(lane * 6 + index, lane * 4 + corners[index]);
+}
+
+inline float waterFresnel(float cosine) {
+    float grazing = 1.f - saturate(cosine);
+    float square = grazing * grazing;
+    return 0.028f + 0.972f * square * square * grazing;
+}
+
+inline float2 swell(float2 position, float time, texture2d<half> water) {
+    float2 uv = (position + time * float2(0.85f, 0.45f)) / float2(84, 56);
+    return (float2(water.sample(repeatLinear, uv, level(0)).yz) * 2.f - 1.f) * 0.095f;
+}
+
+struct Horizon { float4 position [[position]]; float3 direction; };
+vertex Horizon background(uint index [[vertex_id]], constant View &view [[buffer(0)]]) {
+    float2 screen = float2(index == 1 ? 3 : -1, index == 2 ? 3 : -1);
+    float4 farPoint = view.inverse * float4(screen, 0, 1);
+    float4 nearPoint = farPoint + view.inverse[2];
+    return {float4(screen, 0, 1), farPoint.xyz * nearPoint.w - nearPoint.xyz * farPoint.w};
+}
+constexpr sampler surfaceSampler(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
+constexpr sampler compareSun(coord::normalized, address::clamp_to_edge, filter::linear, compare_func::greater_equal);
+
+inline float mountainCover(float3 relative, constant Environment &light, depth2d<float> mountains, float local) {
+    if (!light.surface.w || light.sunlight.w < 0.01f) return 0.f;
+    float3 point = (light.mountain * float4(relative, 1)).xyz;
+    float edge = max(abs(point.x), abs(point.y));
+    if (edge >= 1.f) return 0.f;
+    float2 uv = point.xy * float2(0.5f, -0.5f) + 0.5f;
+    float shade = 0.f;
+    if (local < 1.f) {
+        shade = (1.f - local) * (1.f - mountains.sample_compare(compareSun, uv, point.z + 8.f / 4096.f));
+    }
+    if (local > 0.f) {
+        float extent = min(160.f, light.settings.w) - dot(relative, light.sun.xyz);
+        float remote = point.z + max(8.f, extent) / 4096.f;
+        shade += local * (1.f - mountains.sample_compare(compareSun, uv, remote));
+    }
+    return shade * light.sunlight.w * (1.f - smoothstep(0.84f, 1.f, edge));
+}
+
+inline float3 horizonColor(float alignment, float daylight, float twilight) {
+    float3 horizon = mix(float3(0.025f, 0.042f, 0.087f), float3(0.365f, 0.512f, 0.68f), daylight);
+    float glow = alignment * alignment;
+    float3 dusk = mix(float3(0.36f, 0.174f, 0.204f), float3(1.f, 0.44f, 0.134f), glow);
+    return mix(horizon, dusk, twilight * (0.42f + 0.58f * glow));
+}
+
+inline float3 skyTint(constant Environment &light) {
+    return 1.f + (light.look.sky.x - 1.f) * float3(-0.38f, 0.03f, 0.34f);
+}
+
+// Lookup tables store their end points at texel centres.
+inline float3 tableColor(texture2d<half> table, float2 coords) {
+    float2 size = float2(table.get_width(), table.get_height());
+    return float3(table.sample(lightSampler, (coords * (size - 1.f) + 0.5f) / size, level(0)).rgb);
+}
+
+inline float3 scatterSky(float elevation, float cosine, constant Environment &light) {
+    float altitude = saturate(elevation);
+    float3 sky = tableColor(light.skyView, sqrt(saturate(float2(0.5f - cosine * 0.5f, altitude))));
+    float3 night = mix(float3(0.025f,0.037f,0.074f), float3(0.0025f,0.005f,0.019f), smoothstep(0.f,0.55f,altitude));
+    float twilight = light.skyFactors.y * exp(-altitude * 4.f);
+    float3 sunset = float3(0.41f, 0.10f, 0.038f) * twilight * (0.2f + 0.8f * saturate(cosine));
+    return night * (1.f - light.skyFactors.x) + sky + sunset;
+}
+
+inline float3 skyLight(float elevation, float facing, constant Environment &light) {
+    float daylight = light.skyFactors.x;
+    float3 zenith = mix(float3(0.003f, 0.008f, 0.028f), float3(0.045f, 0.162f, 0.475f), daylight);
+    float3 horizon = horizonColor(saturate(facing), daylight, light.skyFactors.y);
+    float altitude = max(elevation, 0.f);
+    float3 color = mix(zenith, horizon, 0.039f / (altitude * altitude + 0.039f));
+    if (light.surface.y & Feature::scatteringSky)
+        color = mix(color, scatterSky(altitude, facing, light), 0.79f);
+    return color * skyTint(light);
+}
+
+inline float hash31(float3 p) {
+    p = fract(p * float3(0.1031f, 0.1030f, 0.0973f));
+    p += dot(p, p.yzx + 33.33f);
+    return fract((p.x + p.y) * p.z);
+}
+
+inline float edgeNoise(float3 corner, float x) {
+    return mix(hash31(corner), hash31(corner + float3(1.f, 0.f, 0.f)), x);
+}
+
+inline float noise3(float3 p) {
+    float3 cell = floor(p);
+    float3 f = p - cell;
+    f = f * f * (3.f - 2.f * f);
+    return mix(mix(edgeNoise(cell, f.x), edgeNoise(cell + float3(0.f, 1.f, 0.f), f.x), f.y),
+               mix(edgeNoise(cell + float3(0.f, 0.f, 1.f), f.x), edgeNoise(cell + float3(0.f, 1.f, 1.f), f.x), f.y), f.z);
+}
+
+// Random value and radial falloff of the star in a cell.
+inline float2 starAt(float3 position, float inner, float outer) {
+    float3 offset = fract(position) - 0.5f;
+    return float2(hash31(floor(position)), 1.f - smoothstep(inner, outer, dot(offset, offset)));
+}
+
+inline float3 endFlashDir(float4 climate) {
+    float cx = cos(climate.z);
+    return float3(-cx * sin(climate.w), -sin(climate.z), cx * cos(climate.w));
+}
+
+inline float3 nonOverworldSky(float3 direction, constant Environment &light, bool detail) {
+    float3 base = light.haze.rgb * light.haze.rgb;
+    if (light.climate.x > 0.5f) {
+        float y = direction.y;
+        float up = smoothstep(-0.22f, 0.22f, y);
+        float horizon = exp(-y * y * 14.f);
+        float3 zenith = mix(base * float3(0.26f, 0.20f, 0.40f), float3(0.0018f, 0.0010f, 0.0042f), 0.55f);
+        float3 abyss = float3(0.0007f, 0.0005f, 0.0018f);
+        float3 band = base * float3(1.12f, 0.88f, 1.32f) + float3(0.0030f, 0.0014f, 0.0060f);
+        float3 sky = mix(mix(abyss, zenith, up), band, horizon * mix(0.72f, 0.92f, up));
+        if (detail && (light.surface.y & Feature::scatteringSky)) {
+            float3 riftAxis = normalize(float3(0.32f, 0.86f, -0.39f));
+            float riftDot = dot(direction, riftAxis);
+            float rift = exp(-riftDot * riftDot * 12.f);
+            float3 warped = direction * 3.0f + float3(1.7f, -0.9f, 2.3f);
+            float n0 = noise3(warped);
+            float3 q = warped * 2.05f + float3(n0 * 1.7f, -n0 * 1.4f, n0 * 1.2f);
+            float n1 = noise3(q);
+            float n2 = noise3(q * 2.2f + float3(3.1f, -2.4f, 1.7f));
+            float fbm = n0 * 0.42f + n1 * 0.36f + n2 * 0.22f;
+            float ridge = 1.f - abs(n1 * 2.f - 1.f);
+            float filament = smoothstep(0.34f, 0.82f, fbm * 0.62f + ridge * ridge * 0.38f) * rift;
+            float wisp = smoothstep(0.40f, 0.84f, fbm) * (0.25f + 0.55f * horizon);
+            float3 nebulaA = float3(0.024f, 0.010f, 0.046f);
+            float3 nebulaB = float3(0.009f, 0.022f, 0.040f);
+            float3 nebula = mix(nebulaA, nebulaB, smoothstep(0.32f, 0.74f, n2)) * filament
+                          + float3(0.009f, 0.005f, 0.018f) * wisp * mix(0.45f, 1.f, up);
+            sky += nebula * light.look.sky.y;
+        }
+        float flash = light.climate.y;
+        if (flash > 0.001f) {
+            float align = saturate(dot(direction, endFlashDir(light.climate)));
+            float glow = powr(align, 4.5f) * 0.22f + powr(align, 22.f) * 0.58f;
+            sky += float3(0.56f, 0.32f, 0.88f) * (flash * glow);
+        }
+        if (detail) {
+            float3 cell = direction * 155.f;
+            float2 star = starAt(cell, 0.006f, 0.075f);
+            float vis = smoothstep(0.972f, 1.f, star.x) * mix(0.35f, 1.f, smoothstep(-0.35f, 0.15f, y));
+            float hue = hash31(floor(cell) + 17.3f);
+            float3 starCol = mix(float3(0.76f, 0.68f, 1.f), float3(0.68f, 0.88f, 1.f), hue);
+            sky += starCol * (star.y * vis * 0.42f);
+            if (light.surface.y & Feature::scatteringSky) {
+                float2 big = starAt(direction * 85.f + 41.2f, 0.004f, 0.055f);
+                float vis2 = smoothstep(0.991f, 1.f, big.x) * smoothstep(-0.2f, 0.25f, y);
+                sky += float3(0.90f, 0.78f, 1.f) * (big.y * vis2 * 0.75f);
+            }
+        }
+        return sky;
+    }
+    if (light.surface.y & Feature::scatteringSky) {
+        float warmBias = saturate((light.haze.r - light.haze.b * 0.7f) * 2.5f + 0.35f);
+        float3 lower = base * mix(float3(1.f), float3(1.24f, 0.96f, 0.74f), warmBias)
+                     + float3(0.012f, 0.0032f, 0.0006f) * warmBias;
+        float3 upper = base * float3(0.66f, 0.62f, 0.70f);
+        return direction.y < 0.f ? mix(base, lower, saturate(-direction.y) * 0.55f)
+                                 : mix(base, upper, saturate(direction.y) * 0.48f);
+    }
+    return base;
+}
+
+inline float3 nonOverworldFog(float3 color, float3 relative, float distance, float rangeFog, float3 fallbackHaze,
+                              constant Environment &light) {
+    float3 dir = relative / max(distance, 1.e-4f);
+    bool atmo = (light.surface.y & Feature::scatteringSky) != 0u;
+    float haze;
+    if (light.climate.x > 0.5f) {
+        float rate = (atmo ? 0.0024f : 0.0018f) * light.look.sky.y * (1.f + 0.45f * saturate(-dir.y));
+        haze = (1.f - exp(-max(0.f, distance - 32.f) * rate)) * 0.78f;
+    } else {
+        bool vol = (light.surface.y & Feature::fogLighting) != 0u;
+        float fogEnd = max(48.f, light.climate.y);
+        float start = clamp(light.climate.z, 0.f, fogEnd * 0.5f);
+        float rate = ((vol ? 1.28f : 1.55f) / fogEnd) * light.look.sky.y;
+        haze = 1.f - exp(-max(0.f, distance - start * 0.5f) * rate);
+    }
+    float amount = max(haze, rangeFog);
+    if (amount <= 0.f) return color;
+    float3 target = atmo ? nonOverworldSky(dir, light, false) : fallbackHaze;
+    return mix(color, target, amount);
+}
+
+inline float3 daylightSky(float3 direction, constant Environment &light, texture2d<half> panorama) {
+    if (light.haze.w == 0.f) return otherWorld ? nonOverworldSky(direction, light, false) : light.haze.rgb * light.haze.rgb;
+    float daylight = light.skyFactors.x;
+    float twilight = light.skyFactors.y;
+    float facing = clamp(dot(direction, light.sun.xyz), -1.f, 1.f);
+    float alignment = saturate(facing);
+    float3 color = skyLight(direction.y, facing, light);
+    float3 sunTint = mix(float3(1.f, 0.80f, 0.54f), float3(1.f, 0.35f, 0.095f), twilight);
+    float radius = light.skyFactors.w;
+    float disc = 1.f - smoothstep(0.0004f * radius, 0.00054f * radius, 1.f - abs(facing));
+    float halo = 0.003f / (1.003f - abs(facing));
+    if (customTexture) {
+        constexpr sampler skySampler(coord::normalized, s_address::repeat, t_address::clamp_to_edge, filter::linear);
+        float2 uv = float2(atan2(direction.x, direction.z) / (2.f * M_PI_F), -asin(clamp(direction.y, -1.f, 1.f)) / M_PI_F) + 0.5f;
+        half4 layer = panorama.sample(skySampler, uv, level(0.f));
+        color = mix(color, float3(layer.rgb * layer.rgb) * (0.1f + 0.9f * daylight), float(layer.a));
+    }
+    color += sunTint * (0.18f * pow(alignment, 12.f) + halo * alignment * 0.9f) * daylight * light.look.sky.y;
+    color += (facing > 0.f ? sunTint * (disc * 3.f) : float3(0.59f, 0.76f, 1.f) * (disc + halo * 0.18f))
+           * smoothstep(-0.035f, 0.025f, direction.y);
+    float3 sky = mix(light.haze.rgb * light.haze.rgb, color, light.sun.w);
+    if (light.surface.y & Feature::weatherClouds) sky += light.weather.w * float3(0.42f, 0.48f, 0.64f);
+    return sky;
+}
+
+inline float airHaze(float distance, float range, constant Environment &light) {
+    if (light.surface.y & Feature::scatteringSky)
+        return (1.f - exp(-max(0.f, distance - 26.f) * (0.00146f + 0.0013f * light.weather.x) * light.look.sky.y)) * 0.9f;
+    return 0.34f * light.look.sky.y * smoothstep(50.f, max(51.f, range), distance);
+}
+
+inline float3 hazeColor(float3 relative, constant Environment &light) {
+    float3 color = light.haze.rgb * light.haze.rgb;
+    if ((light.surface.y & Feature::scatteringSky) && light.haze.w && !light.settings.x) {
+        float cosine = clamp(dot(normalize(relative), light.sun.xyz), -1.f, 1.f);
+        float3 sky = scatterSky(0.09f, cosine, light);
+        color = mix(color, sky * skyTint(light), light.sun.w * 0.72f);
+    }
+    return color;
+}
+
+inline half4 sampleAerial(float3 relative, float distance, constant Environment &light) {
+    float3 dir = relative / max(distance, 1.e-4f);
+    float alignment = clamp(dot(dir, light.sun.xyz), -1.f, 1.f);
+    float u = sqrt(saturate(0.5f - 0.5f * alignment));
+    float v = 0.5f + 0.5f * copysign(sqrt(saturate(abs(dir.y))), dir.y);
+    float w = sqrt(saturate(max(0.f, distance - 24.f) / 2048.f));
+    float3 uvw = fma(float3(u, v, w), 0.9375f, 0.03125f);
+    return light.aerialView.sample(lightSampler, uvw, level(0));
+}
+
+inline float3 applyAerial(float3 color, float3 relative, float distance, float rangeFog, float3 fallbackHaze,
+                          constant Environment &light) {
+    if (otherWorld && light.haze.w == 0.f) {
+        return nonOverworldFog(color, relative, distance, rangeFog, fallbackHaze, light);
+    }
+    if (atmospheric && light.haze.w && !light.settings.x) {
+        if (distance > 24.f) {
+            half4 ap = sampleAerial(relative, distance, light);
+            half T = clamp(ap.a, 0.12h, 1.h);
+            half3 extExp = mix(half3(0.62h, 0.96h, 1.48h), half3(1.h), half(light.weather.x * 0.75f));
+            half3 T3 = clamp(exp2(log2(T) * extExp), 0.08h, 1.h);
+            half sunW = half(light.sun.w);
+            half dayWeight = half(light.skyFactors.x) * sunW;
+            half3 skyFog = min(ap.rgb * half3(skyTint(light)), (1.h - T3) * 0.92h) * sunW;
+            half3 nightFog = half3(fallbackHaze) * (1.h - T3) * (1.h - dayWeight);
+            color = float3(half3(color) * T3 + skyFog + nightFog);
+        }
+        if (rangeFog > 0.f) {
+            float3 horizon = mix(fallbackHaze, hazeColor(relative, light), light.sun.w);
+            color = mix(color, horizon, rangeFog);
+        }
+        return color;
+    }
+    float fog = max(light.haze.w ? airHaze(distance, light.settings.w, light) : 1.f - exp(-distance * 0.018f), rangeFog);
+    return fog > 0.f ? mix(color, fallbackHaze, fog) : color;
+}
+
+inline float waterRange(constant Environment &light) {
+    return min(128.f, light.settings.w * 0.75f);
+}
+
+inline float3 biomeWaterRatio(float4 waterTint) {
+    if (waterTint.a < 0.5f) return float3(1.f);
+    return clamp(waterTint.rgb / float3(0.247f, 0.463f, 0.894f), 0.45f, 1.9f);
+}
+
+inline float3 waterBase(half3 tint, constant Environment &light) {
+    float3 pigment = float3(0.f, 0.35f, 0.25f) + (light.look.water.y - 1.f) * float3(0.f, 0.15f, -0.18f);
+    float3 base = mix(pigment, float3(tint), 0.5f);
+    return base * (0.26837f / max(dot(base, float3(0.2126f, 0.7152f, 0.0722f)), 0.00001f));
+}
+
+constant float cloudHeight = 32.f;
+constant float cloudPeriod = 1536.f;
+
+inline float cloudMass(float3 point, float clear, texture2d<half> noise, texture3d<half> volume) {
+    float height = saturate(point.y / cloudHeight);
+    float coverage = noise.sample(repeatLinear, point.xz / cloudPeriod, level(0)).r;
+    float topEdge = 0.40f + 0.22f * saturate((coverage - 0.45f) * 2.5f);
+    float profile = smoothstep(0.f, 0.16f, height) * (1.f - smoothstep(topEdge, 1.f, height));
+    // Erosion only removes mass and fine detail adds at most 0.0324, so clear air needs neither volume sample.
+    float limit = coverage - 0.465f - (1.f - profile) * 0.185f + 0.13f * (1.f - clear);
+    if (profile <= 0.f || limit <= -0.0325f) return 0.f;
+    float base = limit - float(volume.sample(repeatLinear, point / 96.f, level(0)).r) * 0.165f;
+    if (base <= -0.0325f) return 0.f;
+    float detailFine = float(volume.sample(repeatLinear, point / 36.f + float3(0.17f, 0.08f, -0.13f), level(0)).g);
+    float edgeMask = 1.f - smoothstep(0.05f, 0.28f, base);
+    float mass = base - (detailFine - 0.36f) * (0.09f * edgeMask);
+    return smoothstep(0.f, 0.20f, mass) * profile;
+}
+
+inline float cloudLight(float3 point, float skylight, constant Environment &light, texture2d<half> shade) {
+    if (!light.clouds.z || skylight <= 0.f || point.y >= light.settings.z + cloudHeight) return 1.f;
+    float height = light.settings.z + 0.5f * cloudHeight - point.y;
+    float2 uv = (point.xz - light.clouds.xy + height * light.cloudSlope) / cloudPeriod;
+    float cover = shade.sample(repeatLinear, uv, level(0)).r;
+    float optical = cover * 4.8f * light.look.sky.w / max(light.sun.y, 0.2f);
+    float fade = saturate((height + 0.5f * cloudHeight) / cloudHeight);
+    fade *= 1.f - smoothstep(0.64f, 1.f, height / max(1.f, light.cloudDistance * light.sun.y));
+    return 1.f - light.clouds.z * skylight * fade * (1.f - exp(-optical));
+}
+
+inline float3 reflectedSky(float3 point, float3 direction, constant Environment &light,
+                           texture2d<half> panorama, texture2d<half> layers) {
+    float3 background = daylightSky(direction, light, panorama);
+    if (!(effects & Feature::cloudReflections) || !light.clouds.w || direction.y <= 0.01f || point.y >= light.settings.z + cloudHeight) return background;
+    float bottom = light.settings.z - point.y;
+    float reach = max(0.f, bottom) / direction.y;
+    if (reach >= light.clouds.w) return background;
+    float2 origin = (point.xz - light.clouds.xy) / cloudPeriod;
+    float2 slope = direction.xz / (direction.y * cloudPeriod);
+    float transmittance = 1.f, radiance = 0.f;
+    float facing = saturate(dot(direction, light.sun.xyz));
+    for (uint index = 0; index < 4; ++index) {
+        float altitude = (float(index) + 0.5f) * 0.25f;
+        float height = bottom + altitude * cloudHeight;
+        float density = layers.sample(repeatLinear, origin + height * slope, level(0))[index];
+        float fade = saturate(height / 8.f + 0.5f) * (1.f - smoothstep(0.64f, 1.f, height / (direction.y * light.clouds.w)));
+        float passing = exp(-1.2f * density * light.look.sky.w * fade / direction.y);
+        radiance += (0.38f + 0.68f * altitude) * transmittance * (1.f - passing);
+        transmittance *= passing;
+    }
+    float storm = light.weather.z;
+    float3 white = mix(light.cloudWhite.rgb, float3(1.f, 0.53f, 0.3f), light.cloudWhite.w * (0.42f + 0.5f * facing));
+    white = mix(white, float3(0.24f, 0.28f, 0.37f), 0.65f * storm);
+    float silver = (1.f - transmittance) * powr(facing, 8.f) * (0.34f + 0.84f * transmittance) * (1.f - 0.55f * storm);
+    radiance = radiance * (1.f - 0.32f * storm) + silver + (1.f - transmittance) * light.weather.w * 0.75f;
+    return background * transmittance + white * radiance;
+}
+
+// Specular lobe of the sun or moon on water, times the incident cosine.
+inline float waterLobe(float3 normal, float3 incident, float3 sun, float rough) {
+    float halfway = saturate(dot(normal, normalize(sun - incident)));
+    float divisor = halfway * halfway * (rough - 1.f) + 1.f;
+    return rough / (M_PI_F * divisor * divisor + 1.e-5f) * saturate(dot(normal, sun));
+}
+
+inline float3 openWater(float3 point, float3 incident, float3 base, float skylight, float2 waves, constant Environment &light,
+                        texture2d<half> panorama, texture2d<half> layers) {
+    waves *= light.look.water.z;
+    float3 normal = normalize(float3(waves.x, 1.f, waves.y));
+    float3 reflection = reflectedSky(point, reflect(incident, normal), light, panorama, layers);
+    float day = light.skyFactors.x;
+    float3 deep = base * base * (0.66f * mix(0.10f, 1.f, day));
+    float fresnel = waterFresnel(dot(-incident, normal));
+    float3 waterCol = mix(deep, reflection, saturate(fresnel * 0.92f * light.look.water.w));
+    if (light.haze.w) {
+        float3 sun = light.sun.xyz * sign(light.sun.y);
+        float rough = powr(0.068f + 0.045f * light.look.material.x, 4.f);
+        float glint = min(waterLobe(normal, incident, sun, rough) * fresnel * 0.26f, 2.0f);
+        float3 glintTint = light.sun.y < 0.f ? light.moonlight.rgb * (0.75f * light.moonlight.w)
+                                             : float3(1.35f, 1.05f, 0.62f) * light.sun.w;
+        waterCol += glintTint * (glint * light.look.material.z) * smoothstep(0.15f, 0.85f, skylight);
+    }
+    return waterCol * (skylight * skylight);
+}
+
+constant float skyKnee = 0.72f;
+constant float skyCurve = 3.2f;
+
+inline float3 deepWater(float3 ratio) {
+    return float3(0.004f, 0.014f, 0.058f) * mix(float3(1.f), ratio * ratio, 0.65f);
+}
+
+inline bool murkySky(constant Environment &light) {
+    return light.settings.x && !(light.surface.y & Feature::waterOptics);
+}
+
+inline float3 compressSky(float3 color) {
+    float3 peak = max(color - skyKnee, 0.f);
+    return min(color, skyKnee) + peak / (1.f + skyCurve * peak);
+}
+
+[[early_fragment_tests]] fragment half4 atmosphere(Horizon input [[stage_in]],
+                           constant Environment &light [[buffer(5)]],
+                           texture2d<half> panorama [[texture(6), function_constant(customTexture)]]) {
+    float3 direction = normalize(input.direction);
+    float3 underwaterSky = deepWater(biomeWaterRatio(light.waterTint)) * light.skyFactors.x;
+    float3 skyColor = compressSky(murkySky(light) ? underwaterSky : daylightSky(direction, light, panorama));
+    if (light.haze.w && !light.settings.x && light.sun.y < -0.06f && direction.y > 0.04f) {
+        float2 star = starAt(direction * 180.f, 0.005f, 0.085f);
+        float opacity = star.y * smoothstep(0.976f, 1.f, star.x);
+        opacity *= smoothstep(0.06f, 0.32f, -light.sun.y) * light.sun.w * smoothstep(0.04f, 0.33f, direction.y);
+        skyColor += float3(0.67f, 0.78f, 1.f) * opacity * (1.f - smoothstep(0.011f, 0.033f, skyColor.g));
+    }
+    return half4(half3(sqrt(skyColor)), 1);
+}
+
+[[early_fragment_tests]] fragment half4 dimensionSky(Horizon input [[stage_in]], constant Environment &light [[buffer(5)]]) {
+    float3 direction = normalize(input.direction);
+    float3 underwaterSky = deepWater(biomeWaterRatio(light.waterTint)) * light.skyFactors.x;
+    return half4(half3(sqrt(compressSky(murkySky(light) ? underwaterSky : nonOverworldSky(direction, light, true)))), 1);
+}
+
+fragment void shadowCutout(Pixel input [[stage_in]], texture2d<half> atlas [[texture(0)]]) {
+    if (input.material == 4 || atlas.sample(texel, input.uv, level(0)).a < 0.5h) discard_fragment();
+}
+
+inline float sunlight(depth2d<float> shadows, float3 point, float distance, float softness, float rotation = 0.f) {
+    float2 uv = point.xy * float2(0.5f, -0.5f) + 0.5f;
+    float depth = point.z + 0.00042f;
+    if (distance >= 32.f || !softness) return shadows.sample_compare(compareSun, uv, depth);
+    float size = shadows.get_width();
+    if (softShadows) {
+        constexpr float2 samples[] = {float2(-0.70f, -0.37f), float2(0.46f, -0.82f),
+            float2(0.73f, 0.44f), float2(-0.32f, 0.76f), float2(-0.91f, 0.26f),
+            float2(0.05f, -0.46f), float2(0.36f, 0.10f), float2(-0.21f, 0.15f)};
+        float c = cos(rotation), s = sin(rotation);
+        float total = 0, count = 0;
+        for (uint index = 0; index < 4; ++index) {
+            float2 offset = float2(samples[index].x * c - samples[index].y * s,
+                                   samples[index].x * s + samples[index].y * c);
+            float gap = shadows.sample(texel, uv + offset * (3.f / size), level(0)) - depth;
+            if (gap > 0.f) {
+                total += gap;
+                count += 1.f;
+            }
+        }
+        float separation = 320.f * total / max(1.f, count);
+        float radius = min(0.19f, separation * 0.014f) * softness * (1.f - smoothstep(24.f, 32.f, distance));
+        float diameter = radius * size / 128.f;
+        if (diameter > 0.5f) {
+            float result = 0;
+            for (uint index = 0; index < 8; ++index) {
+                float2 offset = float2(samples[index].x * c - samples[index].y * s,
+                                       samples[index].x * s + samples[index].y * c);
+                result += shadows.sample_compare(compareSun, uv + offset * (radius / 128.f), depth);
+            }
+            return mix(shadows.sample_compare(compareSun, uv, depth), result * 0.125f, smoothstep(0.5f, 1.25f, diameter));
+        }
+    }
+    float2 phase = fract(uv * size - 0.5f);
+    float2 weights = 1.f + 2.f * phase;
+    float scale = softness * (1.f - smoothstep(24.f, 32.f, distance)) / size;
+    float2 low = uv - (phase + (1.f - phase) / (4.f - weights)) * scale;
+    float2 high = uv + (1.f - phase + phase / weights) * scale;
+    float2 amount = weights * 0.25f;
+    float top = mix(shadows.sample_compare(compareSun, low, depth),
+                    shadows.sample_compare(compareSun, float2(high.x, low.y), depth), amount.x);
+    float bottom = mix(shadows.sample_compare(compareSun, float2(low.x, high.y), depth),
+                       shadows.sample_compare(compareSun, high, depth), amount.x);
+    return mix(top, bottom, amount.y);
+}
+
+inline bool obstructed(ray path, instance_acceleration_structure scene, Table table) {
+    intersector<triangle_data, instancing> tracer;
+    tracer.assume_geometry_type(geometry_type::triangle);
+    tracer.accept_any_intersection(true);
+    return tracer.intersect(path, scene, 255, table).type != intersection_type::none;
+}
+
+inline float3 throughMedia(float3 point, float3 direction, float range, constant Environment &light,
+                           texture3d<half, access::read> cells, bool water) {
+    bool submerged = water && (light.surface.z & Field::water) && min(point.y, point.y + range * direction.y) < light.waterLevel;
+    if (!submerged && !(light.surface.z & Field::glass)) return 1.f;
+    float3 start = point - light.fieldOrigin.xyz;
+    float3 low = submerged ? float3(0.f) : light.glassLow;
+    float3 high = submerged ? float3(light.fieldOrigin.w) : light.glassHigh;
+    float3 stride = 1.f / max(abs(direction), 1.e-6f);
+    bool3 forward = direction >= 0.f;
+    float3 inverse = select(-stride, stride, forward);
+    float3 enter = (select(high, low, forward) - start) * inverse;
+    float3 leave = (select(low, high, forward) - start) * inverse;
+    float distance = max(0.f, max(enter.x, max(enter.y, enter.z)));
+    range = min(range, min(leave.x, min(leave.y, leave.z)));
+    if (distance >= range) return 1.f;
+    int3 cell = int3(clamp(floor(start + direction * distance), low, high - 1.f));
+    int3 step = select(int3(-1), int3(1), forward);
+    float3 next = (float3(cell) + select(float3(0), float3(1), forward) - start) * inverse;
+    float3 opticalDepth = 0.f;
+    for (uint left = 3u * cells.get_width(); left && all(uint3(cell) < cells.get_width()); --left) {
+        half4 sample = cells.read(uint3(cell));
+        uint kind = uint(round(sample.w * 255.h));
+        float exit = min(next.x, min(next.y, next.z));
+        float thickness = min(range, exit) - distance;
+        if (kind == 2 && thickness > 0.001f) {
+            float3 color = float3(sample.rgb);
+            float3 filter = 0.12f + 0.85f * color / max(0.1f, max(color.r, max(color.g, color.b)));
+            opticalDepth -= log(filter) * thickness;
+        }
+        if (submerged && kind == 3) {
+            float3 waterAbs = float3(0.26f, 0.10f, 0.055f) * mix(float3(1.f), 1.f / biomeWaterRatio(light.waterTint), 0.55f);
+            opticalDepth += thickness * waterAbs;
+        }
+        if (exit >= range) break;
+        bool3 cross = next <= exit;
+        cell += select(int3(0), step, cross);
+        next += select(float3(0), stride, cross);
+        distance = exit;
+    }
+    return exp(-opticalDepth);
+}
+
+inline float2 unpackSourceExtent(float packed) {
+    uint bits = uint(max(0.f, packed) + 0.5f);
+    return float2(float((bits >> 12u) & 4095u) * 0.001f, float(bits & 4095u) * 0.00025f);
+}
+
+inline float3 localVisibility(float3 origin, float3 direction, float distance, float radius, float2 pixel,
+                              instance_acceleration_structure scene,
+                              Table table, constant Environment &light, texture3d<half, access::read> cells,
+                              bool soften, bool filter) {
+    if (distance <= 0.08f) return 1.f;
+    float center = float(!obstructed(ray(origin, direction, 0.005f, distance - 0.035f), scene, table));
+    float visibility = center;
+    if (soften && radius > 0.01f && distance > 0.55f) {
+        float3 side = normalize(cross(direction, abs(direction.y) > 0.9f ? float3(1,0,0) : float3(0,1,0)));
+        float3 up = cross(side, direction);
+        float size = min(0.42f, radius / distance);
+        constexpr float2 outer[4] = {
+            float2(0.913f, 0.223f), float2(-0.223f, 0.913f),
+            float2(-0.913f, -0.223f), float2(0.223f, -0.913f)
+        };
+        constexpr float2 inner[4] = {
+            float2(0.367f, 0.524f), float2(-0.524f, 0.367f),
+            float2(-0.367f, -0.524f), float2(0.524f, -0.367f)
+        };
+        uint lane = (uint(pixel.x) & 1u) + 2u * (uint(pixel.y) & 1u);
+        float3 first = (side * outer[lane].x + up * outer[lane].y) * size;
+        float sum = center + float(!obstructed(ray(origin, normalize(direction + first), 0.005f, distance - 0.035f), scene, table));
+        // Each pixel of a quad tests its own rim point. Only a disagreement on one surface needs the remaining rays.
+        float agreed = quad_sum(sum);
+        bool settled = quad_sum(1u) == 4u && quad_max(distance) - quad_min(distance) < 0.25f && (agreed == 0.f || agreed == 8.f);
+        for (uint sample = 0u; !settled && sample < 4u; ++sample) {
+            if (sample == lane) continue;
+            float3 offset = (side * outer[sample].x + up * outer[sample].y) * size;
+            sum += float(!obstructed(ray(origin, normalize(direction + offset), 0.005f, distance - 0.035f), scene, table));
+        }
+        if (!settled && sum > 0.f && sum < 5.f) {
+            for (uint sample = 0u; sample < 4u; ++sample) {
+                float3 offset = (side * inner[sample].x + up * inner[sample].y) * size;
+                sum += float(!obstructed(ray(origin, normalize(direction + offset), 0.005f, distance - 0.035f), scene, table));
+            }
+            visibility = sum * (1.f / 9.f);
+        } else {
+            visibility = center;
+        }
+    }
+    if (filter && visibility > 0.f) return visibility * throughMedia(origin, direction, distance, light, cells, true);
+    return visibility;
+}
+
+constant uint localModel = 4u;
+
+// Block light falls by one level per face crossing. Sample on the air side
+// of the receiver, with a continuous position for moving emitters.
+inline float localLevel(float3 delta, float range) {
+    return saturate((range - dot(abs(delta), float3(1.f))) / 15.f);
+}
+
+inline float3 directLights(float3 point, float3 normal, float2 pixel, constant LocalLights &lights,
+                           instance_acceleration_structure scene, Table table, constant Environment &light,
+                           texture3d<half, access::read> cells, bool soften, bool filter, float3 eye,
+                           primitive_acceleration_structure actors, ModelTable actorTable, bool shadowActors) {
+    float3 illumination = 0;
+    for (uint index = 0; index < lights.count; ++index) {
+        LocalSource source = lights.sources[index];
+        float3 delta = source.position.xyz - point;
+        float range = source.position.w;
+        // A smooth-lit face interpolates corner samples half a cell to
+        // either side, even directly below the centre of a light.
+        float3 gap = max(abs(delta - normal * 0.47f), 0.5f * (1.f - abs(normal)));
+        float level = localLevel(gap, range);
+        if (level <= 0.f || dot(normal, delta) <= 0.f) continue;
+        float distance = length(delta);
+        float3 direction = delta / max(distance, 0.001f);
+        float2 extent = unpackSourceExtent(source.color.w);
+        float3 visibility = localVisibility(point, direction, distance, extent.y, pixel, scene, table, light, cells, soften, filter);
+        if (shadowActors && distance > extent.x + 0.03f && any(visibility > 0.f)) {
+            intersector<triangle_data> tracer;
+            tracer.assume_geometry_type(geometry_type::triangle);
+            tracer.accept_any_intersection(true);
+            uint channel = localModel;
+            ray path(point - eye, direction, 0.018f, distance - extent.x);
+            if (tracer.intersect(path, actors, actorTable, channel).type != intersection_type::none) continue;
+        }
+        illumination = max(illumination, source.color.rgb * visibility * level);
+    }
+    return illumination;
+}
+
+inline float3 diffuseRay(float3 normal, float2 seed) {
+    float3 tangent = normalize(cross(abs(normal.y) > 0.9f ? float3(1,0,0) : float3(0,1,0), normal));
+    float angle = seed.x * 2.f * M_PI_F;
+    return sqrt(1.f - seed.y) * normal +
+        sqrt(seed.y) * (tangent * cos(angle) + cross(normal, tangent) * sin(angle));
+}
+
+inline float3 bounceLight(float3 point, float3 normal, float2 pixel, float phase,
+                          instance_acceleration_structure scene, device const Geometry *bases, texture2d<half> atlas,
+                          texture2d<half> lightmap, Table table) {
+    float noise = fract(52.982f * fract(dot(pixel, float2(0.06711056f, 0.00583715f))));
+    float3 direction = diffuseRay(normal, float2(fract(noise + phase * 0.61803399f), fract(noise * 37.7f + phase * 0.3125f)));
+    Hit hit = hardwareTrace(ray(point, direction, 0.01f, 6.f), scene, bases, atlas, table);
+    if (hit.distance <= 0.f) return 0;
+    half3 sample = hit.color;
+    sample *= lightmap.sample(lightSampler, float2(hit.lightUV), level(0)).rgb;
+    return float3(sample * sample) * (0.68f * (1.f - smoothstep(0.4f, 6.f, hit.distance)));
+}
+
+inline half brightest(half3 color) {
+    return max(color.r, max(color.g, color.b));
+}
+
+constant int3 neighborCells[6] = {int3(1, 0, 0), int3(-1, 0, 0), int3(0, 1, 0), int3(0, -1, 0), int3(0, 0, 1), int3(0, 0, -1)};
+
+kernel void spreadLight(texture3d<half, access::read> cells [[texture(0)]],
+                        texture3d<half, access::read> before [[texture(1)]],
+                        texture3d<half, access::write> after [[texture(2)]],
+                        constant uint &step [[buffer(0)]], uint3 index [[thread_position_in_grid]]) {
+    half4 cell = cells.read(index);
+    uint kind = uint(round(cell.w * 255.h)) & 31u;
+    half4 value = 0;
+    if (kind > 16) {
+        half strength = half(kind - 16) / 15.h;
+        value = half4(cell.rgb * strength, strength);
+    } else if (kind != 1 && step) {
+        half3 colors = 0;
+        half total = 0, peak = 0;
+        for (uint axis = 0; axis < 6; ++axis) {
+            uint3 location = uint3(int3(index) + neighborCells[axis]);
+            if (any(location >= before.get_width())) continue;
+            half4 neighbor = before.read(location);
+            half weight = neighbor.w * neighbor.w * neighbor.w;
+            peak = max(peak, neighbor.w);
+            colors += neighbor.rgb * weight;
+            total += neighbor.w * weight;
+        }
+        half strength = max(0.h, peak - 1.h / 15.h);
+        half3 tint = colors / max(total, 0.0001h);
+        if (kind == 2) tint *= mix(half3(0.1h), half3(1.h), cell.rgb / max(0.01h, brightest(cell.rgb)));
+        if (kind == 3) tint *= half3(0.82h, 0.94h, 0.98h);
+        if (kind == 4) strength *= 0.73h;
+        value = half4(tint * strength, strength);
+    }
+    after.write(value, index);
+}
+
+constant uint emitterCap = 4096u;
+constant uint clusterSide = 12u;
+constant uint clusterSlots = 16u;
+constant uint clusterCounts = 1u + emitterCap;
+constant uint clusterLists = clusterCounts + clusterSide * clusterSide * clusterSide;
+
+kernel void collectEmitters(texture3d<half, access::read> cells [[texture(0)]], device atomic_uint *data [[buffer(0)]],
+                            uint3 index [[thread_position_in_grid]]) {
+    uint side = cells.get_width();
+    if (any(index >= side)) return;
+    uint type = uint(round(cells.read(index).w * 255.h));
+    uint kind = type & 31u;
+    if (kind <= 16u) return;
+    uint faces = 0u;
+    for (uint axis = 0; axis < 6; ++axis) {
+        uint3 next = uint3(int3(index) + neighborCells[axis]);
+        uint other = all(next < side) ? uint(round(cells.read(next).w * 255.h)) : 0u;
+        if (other != 1u && other <= 16u) faces |= 1u << axis;
+    }
+    if (!faces) return;
+    uint slot = atomic_fetch_add_explicit(&data[0], 1u, memory_order_relaxed);
+    if (slot < emitterCap)
+        atomic_store_explicit(&data[1u + slot], index.x | (index.y << 6) | (index.z << 12) | ((kind - 16u) << 18)
+                              | (faces << 22) | ((type >> 5) << 28), memory_order_relaxed);
+}
+
+kernel void bucketEmitters(device uint *data [[buffer(0)]], uint index [[thread_position_in_grid]]) {
+    if (index >= clusterSide * clusterSide * clusterSide) return;
+    int3 low = int3(index % clusterSide, index / clusterSide % clusterSide, index / (clusterSide * clusterSide)) * 4;
+    int3 high = low + 3;
+    uint count = min(data[0], emitterCap);
+    uint chosen[clusterSlots];
+    int score[clusterSlots];
+    uint kept = 0;
+    for (uint item = 0; item < count; ++item) {
+        uint packed = data[1u + item];
+        int3 cell = int3(packed & 63u, (packed >> 6) & 63u, (packed >> 12) & 63u);
+        int3 gap = max(max(low - cell, cell - high), int3(0));
+        int reach = int((packed >> 18) & 15u) - (gap.x + gap.y + gap.z);
+        if (reach < -1) continue;
+        if (kept < clusterSlots) {
+            chosen[kept] = packed;
+            score[kept++] = reach;
+            continue;
+        }
+        uint weakest = 0;
+        for (uint slot = 1; slot < clusterSlots; ++slot) if (score[slot] < score[weakest]) weakest = slot;
+        if (reach > score[weakest]) {
+            chosen[weakest] = packed;
+            score[weakest] = reach;
+        }
+    }
+    data[clusterCounts + index] = kept;
+    for (uint slot = 0; slot < kept; ++slot) data[clusterLists + index * clusterSlots + slot] = chosen[slot];
+}
+
+constexpr sampler fieldSampler(coord::normalized, address::clamp_to_zero, filter::linear);
+
+inline half4 blockLight(float3 point, float3 normal, constant Environment &light, texture3d<half> field) {
+    if (!(light.surface.z & Field::emission)) return 0.h;
+    float3 relative = point - light.fieldOrigin.xyz;
+    float3 uv = (relative + normal * 0.47f) / light.fieldOrigin.w;
+    float edge = min(min(relative.x, relative.y), relative.z);
+    edge = min(edge, light.fieldOrigin.w - max(max(relative.x, relative.y), relative.z));
+    return field.sample(fieldSampler, uv, level(0)) * half(smoothstep(0.5f, 5.f, edge));
+}
+
+inline half3 coloredLamp(half4 lamp) {
+    half3 hue = lamp.rgb / max(0.015h, lamp.w);
+    return mix(half3(1.h), hue * hue, 0.85h);
+}
+
+inline half blockLightEnergy(half level) {
+    half l = saturate(level);
+    half b = l / max(0.01h, 4.h - 3.h * l);
+    half b2 = b * b;
+    return b2 * b2;
+}
+
+inline half3 shadowBaseDrop(constant Environment &light, bool moonlit) {
+    if (moonlit) return half3(0.56h, 0.50h, 0.40h) * half(light.moonlight.w);
+    return half3(0.66h, 0.58h, 0.45h) * (0.13h + 0.87h * half(light.sunlight.w)) * half(smoothstep(0.015f, 0.06f, light.sun.y));
+}
+
+inline half3 blockShadowWash(half4 lamp, bool moonlit, half daylight, half moonStrength) {
+    if (lamp.w <= 0.01h) return 0.h;
+    half e = blockLightEnergy(lamp.w);
+    half3 hue = lamp.rgb / max(0.015h, lamp.w);
+    half3 tint = mix(half3(1.h), hue * hue, 0.55h);
+    half scale = moonlit ? (64.h / max(0.5h, moonStrength))
+                         : (48.h / max(0.45h, 0.13h + 0.87h * daylight));
+    return tint * (e * scale);
+}
+
+// The packed light coordinates address the centres of the 16 lightmap texels.
+inline half3 sampleLighting(texture2d<half> lightmap, float block, float sky) {
+    return lightmap.sample(lightSampler, float2(block * 240.f + 8.f, sky * 248.f) / 256.f, level(0)).rgb;
+}
+
+inline half3 lampContribution(half3 mapped, half3 pigment, half4 lamp, half existing, half day, half fade) {
+    half3 color = mapped;
+    half3 hue = lamp.rgb / max(0.015h, lamp.w);
+    if (blockLights) {
+        half influence = saturate(lamp.w * 2.2h) * (1.h - day * 0.92h) * fade;
+        color *= mix(half3(1.h), coloredLamp(lamp) * 1.12h, influence);
+        half gain = max(lamp.w * lamp.w - existing * existing, 0.h);
+        color += pigment * (hue * hue) * (gain * influence * 0.16h);
+    }
+    if (day > 0.01h) {
+        half energy = max(blockLightEnergy(lamp.w) - blockLightEnergy(existing), 0.h);
+        color += pigment * (hue * hue) * (energy * day * 0.25h);
+    }
+    return color;
+}
+
+// Only the sky component responds to directional shadows. Weight all
+// channels together so the edge of a shadow cannot recolor the lamp.
+inline half skyShare(half3 ambient, half3 lamp) {
+    half local = brightest(lamp);
+    return 1.h - local / max(0.0001h, local + brightest(ambient));
+}
+
+inline half3 illuminateSurface(half3 shaded, half3 ambient, half3 lamp) {
+    return mix(ambient, shaded, skyShare(ambient, lamp)) + lamp;
+}
+
+// Daylight saturates the lightmap and leaves a lamp no share to weigh.
+// Fill the shadow by its energy, less what an existing block level filled.
+inline half3 shadowFill(half4 lamp, half level, half existing, half day) {
+    half4 source = half4(lamp.rgb * (level / max(0.001h, lamp.w)), level);
+    half3 wash = blockShadowWash(source, false, day, 0.h) * day;
+    half prior = min(1.h, blockLightEnergy(existing) / max(0.0001h, blockLightEnergy(level)));
+    return 1.h - (1.h + wash * prior) / (1.h + wash);
+}
+
+inline half3 fillShadow(half3 shaded, half3 ambient, half3 fill) {
+    return mix(shaded, max(shaded, ambient), fill);
+}
+
+template<class T> inline vec<T, 2> octSignNotZero(vec<T, 2> value) {
+    return select(vec<T, 2>(-1), vec<T, 2>(1), value >= T(0));
+}
+
+template<class T> inline vec<T, 2> octEncode(vec<T, 3> direction) {
+    T norm = abs(direction.x) + abs(direction.y) + abs(direction.z);
+    vec<T, 2> projected = direction.xy / max(norm, sizeof(T) == 2 ? T(1.e-4h) : T(1.e-6f));
+    if (direction.z <= T(0)) projected = (T(1) - abs(projected.yx)) * octSignNotZero(projected);
+    return projected;
+}
+
+template<class T> inline vec<T, 3> octDecode(vec<T, 2> encoded) {
+    vec<T, 3> vector = vec<T, 3>(encoded.x, encoded.y, T(1) - abs(encoded.x) - abs(encoded.y));
+    if (vector.z < T(0)) vector.xy = (T(1) - abs(vector.yx)) * octSignNotZero(vec<T, 2>(vector.xy));
+    return normalize(vector);
+}
+
+constant half emissiveLevels = 2048.h;
+
+inline half packLightLevels(half block, half sky, bool emissive) {
+    return emissive ? emissiveLevels
+                    : rint(saturate(block) * 127.h) * 16.h + rint(saturate(sky) * 15.h);
+}
+
+inline float2 unpackLightLevels(half packed) {
+    uint value = uint(packed);
+    return float2(float(value >> 4u) / 127.f, float(value & 15u) / 15.f);
+}
+
+inline bool probeVoxelBlocked(texture3d<half, access::read> cells, float3 fromPos, float3 toPos, float4 cellsOrigin) {
+    float3 mid = (fromPos + toPos) * 0.5f - cellsOrigin.xyz;
+    return all(mid >= 0.f) && all(mid < cellsOrigin.w) &&
+           uint(round(cells.read(uint3(mid)).a * 255.h)) == 1u;
+}
+
+// Chebyshev visibility of a probe from the biased point, negative when the probe holds no data.
+inline float probeVisibility(texture2d<half> moments, float3 toProbe, float2 tile, float2 invSize) {
+    float distance = length(toProbe);
+    float2 local = (octEncode(-toProbe / max(distance, 1.e-4f)) * 0.5f + 0.5f) * 4.f + 1.f;
+    half2 moment = moments.sample(lightSampler, (tile + local) * invSize, level(0)).rg;
+    if (moment.x <= 0.001h) return -1.f;
+    float mean = float(moment.x);
+    if (distance <= mean) return 1.f;
+    float variance = max(0.f, float(moment.y) - mean * mean);
+    float delta = distance - mean;
+    return variance / (variance + delta * delta + 1.e-5f);
+}
+
+inline float4 gatherProbesAt(texture2d<half> probes, texture2d<half> moments, texture3d<half, access::read> cells,
+                             float3 point, float3 normal, float3 incomingDir, float4 fieldOrigin, float4 cellsOrigin) {
+    uint side = uint(fieldOrigin.w) >> 1u;
+    float3 biased = point + normal * 0.22f - incomingDir * 0.08f;
+    float3 grid = (biased - fieldOrigin.xyz - 0.5f) * 0.5f;
+    int3 base = int3(floor(grid));
+    if (any(base < 0) || any(base >= int(side) - 1)) return float4(0.f, 0.f, 0.f, -1.f);
+    float3 alpha = saturate(grid - float3(base));
+    float2 invSize = 1.f / float2(float(side * side) * 6.f, float(side) * 6.f);
+    float2 normalLocal = (octEncode(normal) * 0.5f + 0.5f) * 4.f + 1.f;
+    float4 sumIrr = 0.f;
+    float sumWeight = 0.f;
+    for (uint corner = 0; corner < 8; ++corner) {
+        int3 offset = int3(int(corner & 1u), int((corner >> 1u) & 1u), int((corner >> 2u) & 1u));
+        float3 tri = mix(1.f - alpha, alpha, float3(offset));
+        float weight = tri.x * tri.y * tri.z;
+        if (weight < 1.e-3f) continue;
+        int3 probeIdx = base + offset;
+        float3 probePos = fieldOrigin.xyz + float3(probeIdx) * 2.f + 0.5f;
+        float3 toProbe = probePos - point;
+        float toLen = length(toProbe);
+        float wrap = toLen > 1.e-4f ? (dot(toProbe / toLen, normal) + 1.f) * 0.5f : 1.f;
+        weight *= wrap * wrap + 0.02f;
+        if (weight < 1.e-4f || probeVoxelBlocked(cells, biased, probePos, cellsOrigin)) continue;
+        float2 tileOrigin = float2(float(probeIdx.x + probeIdx.z * int(side)) * 6.f, float(probeIdx.y) * 6.f);
+        float seen = probeVisibility(moments, probePos - biased, tileOrigin, invSize);
+        if (seen < 0.f) continue;
+        weight *= max(0.0001f, seen * seen * seen);
+        if (weight < 0.05f) weight *= (weight * weight) / 0.0025f;
+        if (weight < 1.e-4f) continue;
+        half4 irr = probes.sample(lightSampler, (tileOrigin + normalLocal) * invSize, level(0));
+        sumIrr += float4(irr) * weight;
+        sumWeight += weight;
+    }
+    return sumWeight > 1.e-4f ? sumIrr / sumWeight : float4(0.f, 0.f, 0.f, 0.f);
+}
+
+inline float4 gatherProbesFast(texture2d<half> probes, texture2d<half> moments, texture3d<half, access::read> cells,
+                               float3 point, float3 normal, float3 incomingDir, float3 seed, constant Environment &light) {
+    uint side = uint(light.fieldOrigin.w) >> 1u;
+    float3 biased = point + normal * 0.22f - incomingDir * 0.08f;
+    float3 grid = (biased - light.fieldOrigin.xyz - 0.5f) * 0.5f;
+    int3 base = int3(floor(grid));
+    if (any(base < 0) || any(base >= int(side) - 1)) return float4(0.f, 0.f, 0.f, -1.f);
+    float3 alpha = saturate(grid - float3(base));
+    int3 pick = int3(seed < alpha);
+    int3 near = int3(alpha >= 0.5f);
+    int3 candidates[3] = {pick, all(pick == near) ? (1 - near) : near, 1 - pick};
+    float2 invSize = 1.f / float2(float(side * side) * 6.f, float(side) * 6.f);
+    float2 normalLocal = (octEncode(normal) * 0.5f + 0.5f) * 4.f + 1.f;
+    for (uint attempt = 0u; attempt < 3u; ++attempt) {
+        int3 probeIdx = base + candidates[attempt];
+        float3 probePos = light.fieldOrigin.xyz + float3(probeIdx) * 2.f + 0.5f;
+        float3 toProbe = probePos - point;
+        float toLen2 = dot(toProbe, toProbe);
+        float ndot = dot(toProbe, normal);
+        if (toLen2 > 1.e-8f && (ndot <= 0.f || ndot * ndot <= 0.0004f * toLen2)) continue;
+        if (probeVoxelBlocked(cells, biased, probePos, light.fieldOrigin)) continue;
+        float2 tileOrigin = float2(float(probeIdx.x + probeIdx.z * int(side)) * 6.f, float(probeIdx.y) * 6.f);
+        if (probeVisibility(moments, probePos - biased, tileOrigin, invSize) < 0.25f) continue;
+        return float4(probes.sample(lightSampler, (tileOrigin + normalLocal) * invSize, level(0)));
+    }
+    return float4(0.f, 0.f, 0.f, 0.f);
+}
+
+inline float3 bounceLamps(texture2d<half> lamps, float3 point, float3 normal, constant Environment &light) {
+    float3 cell = floor(point + normal * 0.43f - light.fieldOrigin.xyz);
+    if (any(cell < 0.f) || any(cell >= light.fieldOrigin.w)) return 0;
+    uint2 pixel = uint2(cell.x + light.fieldOrigin.w * cell.z, cell.y);
+    half3 energy = lamps.read(pixel).rgb;
+    return float3(energy * energy);
+}
+
+inline float3 facingNormal(device const Vertex *base, uint primitive, float3 direction) {
+    uint first = 3 * (primitive & 1);
+    float3 start = base[corners[first]].position;
+    float3 normal = normalize(cross(float3(base[corners[first+1]].position) - start, float3(base[corners[first+2]].position) - start));
+    return dot(normal, direction) > 0.f ? -normal : normal;
+}
+
+struct SkyBeam { float3 direction, color; float strength; };
+
+inline SkyBeam skyBeam(constant Environment &light) {
+    if (light.sun.y < -0.015f && light.moonlight.w > 0.01f)
+        return {-light.sun.xyz, light.moonlight.rgb, light.moonlight.w * 0.14f};
+    return {light.sun.xyz, light.sunlight.xyz, light.sunlight.w};
+}
+
+// The receiver is camera relative and lifted off the surface; points outside the shadow map trace a ray.
+inline float3 beamIrradiance(SkyBeam beam, float3 point, float3 normal, float3 receiver, bool mapped, float start, float reach,
+                             instance_acceleration_structure scene, Table table, constant Environment &light,
+                             texture3d<half, access::read> cells, depth2d<float> shadows) {
+    float cosine = saturate(dot(normal, beam.direction));
+    if (!light.haze.w || beam.strength <= 0.005f || cosine <= 0.f) return 0;
+    float3 projected = (light.light * float4(receiver, 1.f)).xyz;
+    float visibility;
+    if (mapped && all(abs(projected.xy) < 0.99f) && projected.z > 0.f && projected.z < 1.f)
+        visibility = shadows.sample_compare(compareSun, projected.xy * float2(0.5f,-0.5f) + 0.5f, projected.z + 0.00042f);
+    else visibility = !obstructed(ray(point, beam.direction, start, reach), scene, table);
+    if (visibility <= 0.f) return 0;
+    return throughMedia(point, beam.direction, 24.f, light, cells, false) * beam.color * (visibility * beam.strength * cosine);
+}
+
+inline float3 tracePaths(float3 origin, float3 normal, float2 pixel, float phase, uint bounces,
+                           instance_acceleration_structure scene, device const Geometry *bases,
+                           texture2d<half> atlas, texture2d<half> lightmap, Table table,
+                           constant Environment &light, texture3d<half> field, constant LocalLights &lights,
+                           float3 incident, float roughness, float metal, texture2d<half> probes,
+                           texture2d<half> probeMoments,
+                           texture3d<half, access::read> cells, texture2d<half> lamps,
+                           depth2d<float> shadows, float3 camera, primitive_acceleration_structure actors, ModelTable actorTable) {
+    float noise = fract(52.982f * fract(dot(pixel, float2(0.06711056f, 0.00583715f))));
+    float2 seed = fract(float2(noise, noise * 37.7f) + phase * float2(0.754877666f, 0.569840291f));
+    float3 pathWeight = 1.f, result = 0;
+    intersector<triangle_data, instancing> tracer;
+    tracer.assume_geometry_type(geometry_type::triangle);
+    tracer.set_triangle_cull_mode(triangle_cull_mode::back);
+    for (uint bounce = 0; bounce < bounces; ++bounce) {
+        float3 direction = diffuseRay(normal, seed);
+        if (pathLight) {
+            float grazing = 1.f - saturate(-dot(incident, normal));
+            float specular = mix(0.04f, 0.94f, metal) + (1.f - metal) * 0.96f * powr(grazing, 5.f);
+            if (fract(noise * 13.1f + phase * 0.438289f + float(bounce) * 0.78191f) < specular) {
+                float3 mirror = reflect(incident, normal);
+                direction = normalize(mix(mirror, direction, roughness * roughness));
+            }
+        }
+        seed = fract(seed.yx * float2(1.618034f, 2.414214f) + float2(0.29517f, 0.36921f));
+        float reach = pathLight ? 40.f : 32.f;
+        auto hit = tracer.intersect(ray(origin, direction, 0.012f, reach), scene, 255, table);
+        if (light.surface.z & Field::glass)
+            pathWeight *= throughMedia(origin, direction, hit.type == intersection_type::none ? reach : hit.distance,
+                                       light, cells, false);
+        if (hit.type == intersection_type::none) {
+            if (direction.y > 0.f && light.haze.w)
+                result += pathWeight * skyLight(direction.y, clamp(dot(direction, light.sun.xyz), -1.f, 1.f), light)
+                        * (0.08f + 0.66f * light.sun.w);
+            break;
+        }
+        auto vertices = bases[hit.instance_id].layer[hit.geometry_id];
+        auto base = vertices + 4 * (hit.primitive_id / 2);
+        normal = facingNormal(base, hit.primitive_id, direction);
+        origin += direction * hit.distance + normal * 0.012f;
+        Surface surface = interpolate(vertices, hit.primitive_id, hit.triangle_barycentric_coord);
+        float3 pigment = float3(atlas.sample(texel, surface.uv, level(0)).rgb * surface.tint);
+        float3 lighting = float3(lightmap.sample(lightSampler, float2(surface.lightUV), level(0)).rgb);
+        half4 lamp = blockLight(origin, normal, light, field);
+        float3 irradiance = lighting * lighting * mix(float3(1.f), float3(coloredLamp(lamp)), saturate(float(lamp.w) * 2.f));
+        if (dynamicLight && lights.count) {
+            if (cachedLamps) irradiance += bounceLamps(lamps, origin, normal, light);
+            else {
+                float3 local = directLights(origin, normal, pixel, lights, scene, table, light, cells, false, blockLights,
+                                            camera, actors, actorTable, useModels && localShadows);
+                irradiance += local * local * 0.57f;
+            }
+        }
+        if (cachedBounce) {
+            float3 probeSeed = float3(seed, fract(noise * 7.31f + phase * 0.317f));
+            float4 probe = gatherProbesFast(probes, probeMoments, cells, origin, normal, direction, probeSeed, light);
+            irradiance += 0.72f * probe.rgb;
+        }
+        uint material = (base[0].light >> 19) & 31;
+        if (material == 5) irradiance = max(irradiance, float3(light.look.material.w));
+        if (multiBounce) {
+            SkyBeam beam = skyBeam(light);
+            if (photo) beam.direction = normalize(beam.direction + diffuseRay(float3(0,1,0), seed) * 0.009f);
+            irradiance += beamIrradiance(beam, origin, normal, origin - camera + normal * 0.083f, !photo && light.settings.y > 0.f,
+                                         0.012f, 80.f, scene, table, light, cells, shadows);
+        }
+        if (pathLight) {
+            incident = direction;
+            metal = float(material == 8);
+            roughness = metal ? 0.28f : material == 10 || material == 14 ? 0.22f : 0.78f;
+        }
+        pathWeight *= pigment * pigment * (1.f - 0.6f * smoothstep(1.f, 12.f, hit.distance));
+        result += pathWeight * irradiance;
+        pathWeight *= pathLight ? 0.82f : 0.68f;
+        if (max(max(pathWeight.r, pathWeight.g), pathWeight.b) < 0.012f) break;
+    }
+    return result;
+}
+
+// Terrain alpha stores a block level; the two top codes distinguish
+// emissive surfaces and draws without terrain material data.
+constant half blockAlphaScale = 253.h / 255.h;
+constant half emissiveAlpha = 254.h / 255.h;
+
+inline half lightResponse(half pigment, half illumination) {
+    return saturate(pigment) * sqrt(0.65h * (1.h - 0.85h * illumination * illumination));
+}
+
+struct Finish {
+    float roughness, metal, reflectance, porosity, scatter, emission, occlusion, customF0;
+    float3 f0;
+};
+
+inline Finish surfaceFinish(uint material) {
+    Finish value = {0.79f, 0, 0.04f, 0.28f, 0, 0, 1, 0, float3(0.04f)};
+    switch (material) {
+        case 2: case 3: case 4: case 6: value.scatter = 0.64f; value.roughness = 0.58f; break;
+        case 7: value.roughness = 0.66f; value.porosity = 0.36f; break;
+        case 8: value.roughness = 0.28f; value.metal = 1; value.porosity = 0; break;
+        case 9: case 10: value.roughness = 0.13f; value.porosity = 0; value.reflectance = 0.025f; break;
+        case 11: value.roughness = 0.24f; value.scatter = 0.23f; value.reflectance = 0.085f; break;
+        case 12: value.scatter = 0.35f; value.porosity = 0.85f; break;
+        case 13: value.roughness = 0.97f; value.porosity = 0.97f; break;
+        case 14: value.roughness = 0.32f; value.porosity = 0.04f; value.reflectance = 0.067f; break;
+    }
+    return value;
+}
+
+inline float3 conductorF0(uint code) {
+    switch (code) {
+        case 230u: return float3(0.560f, 0.545f, 0.517f);
+        case 231u: return float3(0.944f, 0.776f, 0.373f);
+        case 232u: return float3(0.913f, 0.921f, 0.925f);
+        case 233u: return float3(0.550f, 0.556f, 0.554f);
+        case 234u: return float3(0.955f, 0.638f, 0.538f);
+        case 235u: return float3(0.632f, 0.626f, 0.641f);
+        case 236u: return float3(0.672f, 0.637f, 0.585f);
+        case 237u: return float3(0.972f, 0.960f, 0.915f);
+        default: return float3(0.04f);
+    }
+}
+
+inline float2 parallaxUV(float2 uv, uint2 uvBounds, float2 deltaX, float2 deltaY,
+                         float3 across, float3 down, float3 relative, float3 geometric,
+                         float distance, texture2d<half> normals, float2 atlasSize, float strength) {
+    float4 baseDetail = float4(normals.sample(texel, uv, level(0)));
+    uint baseCh = uint(round(baseDetail.w * 255.f));
+    if (!(baseCh & 1u)) return uv;
+    float baseH = float(baseCh >> 2u) / 63.f;
+    if (baseH >= 0.985f) return uv;
+    float2 uvMin = float2(uvBounds.x & 32767u, (uvBounds.x >> 16u) & 32767u) / 32768.f;
+    float2 uvMax = float2(uvBounds.y & 32767u, (uvBounds.y >> 16u) & 32767u) / 32768.f;
+    float2 span = uvMax - uvMin;
+    float2 halfTexel = 0.5f / atlasSize;
+    if (any(span <= halfTexel * 4.f)) return uv;
+    float det = deltaX.x * deltaY.y - deltaX.y * deltaY.x;
+    if (abs(det) < 1.e-14f) return uv;
+    float3 viewDir = relative / max(distance, 1.e-4f);
+    float ndotv = -dot(viewDir, geometric);
+    if (ndotv < 0.14f) return uv;
+    float invDet = 1.f / det;
+    float3 dPdu = (across * deltaY.y - down * deltaX.y) * invDet;
+    float3 dPdv = (down * deltaX.x - across * deltaY.x) * invDet;
+    float lenU2 = dot(dPdu, dPdu), lenV2 = dot(dPdv, dPdv);
+    if (lenU2 < 1.e-6f || lenV2 < 1.e-6f) return uv;
+    float fade = (1.f - smoothstep(12.f, 20.f, distance)) * smoothstep(0.14f, 0.38f, ndotv);
+    float pomDepth = 0.045f * clamp(strength, 0.f, 1.5f) * fade;
+    float3 planeShift = viewDir * (pomDepth / ndotv) + geometric * pomDepth;
+    float2 maxShift = float2(dot(planeShift, dPdu) / lenU2, dot(planeShift, dPdv) / lenV2);
+    maxShift = clamp(maxShift, -span * 0.22f, span * 0.22f);
+    float2 lo = uvMin + halfTexel, hi = uvMax - halfTexel;
+    constexpr uint steps = 6u;
+    float layerStep = 1.f / float(steps);
+    float2 uvStep = maxShift * layerStep;
+    float curZ = 1.f;
+    float2 curUV = uv;
+    float prevH = baseH, prevZ = 1.f;
+    float2 prevUV = uv;
+    for (uint step = 0u; step < steps; ++step) {
+        prevUV = curUV;
+        prevZ = curZ;
+        curZ -= layerStep;
+        curUV = clamp(uv + uvStep * float(step + 1u), lo, hi);
+        uint ch = uint(round(float(normals.sample(texel, curUV, level(0)).w) * 255.f));
+        float h = (ch & 1u) ? float(ch >> 2u) / 63.f : 1.f;
+        if (h >= curZ) {
+            float after = h - curZ;
+            float before = prevZ - prevH;
+            float t = saturate(before / max(before + after, 1.e-4f));
+            return clamp(mix(prevUV, curUV, t), lo, hi);
+        }
+        prevH = h;
+    }
+    return curUV;
+}
+
+inline void applyMaps(thread Finish &finish, thread float3 &normal, float2 uv, float2 deltaX, float2 deltaY,
+                      float3 across, float3 down, texture2d<half> normals, texture2d<half> specular,
+                      float presence, float strength) {
+    float4 detail = float4(normals.sample(texel, uv, level(0)));
+    uint channels = uint(round(detail.w * 255.f));
+    if (channels & 1u) {
+        float3 tangent = across * deltaY.y - down * deltaX.y;
+        float3 vertical = down * deltaX.x - across * deltaY.x;
+        float orientation = sign(deltaX.x * deltaY.y - deltaX.y * deltaY.x);
+        float2 slope = clamp((detail.xy * 255.f - 128.f) / 127.f, -1.f, 1.f);
+        float3 delta = tangent * rsqrt(max(1.e-18f, dot(tangent, tangent))) * slope.x
+                     + vertical * rsqrt(max(1.e-18f, dot(vertical, vertical))) * slope.y;
+        float cosine = sqrt(max(0.01f, 1.f - dot(slope, slope)));
+        normal = normalize(normal * mix(1.f, cosine, presence) + delta * (presence * orientation * strength));
+        finish.occlusion = mix(1.f, detail.z, presence);
+    }
+    if (channels & 2u) {
+        float4 info = float4(specular.sample(texel, uv, level(0)));
+        float smooth = 1.f - info.x;
+        finish.roughness = mix(finish.roughness, max(0.06f, smooth * smooth), presence);
+        uint f0Code = uint(round(info.y * 255.f));
+        bool isMetal = f0Code >= 230u;
+        finish.metal = mix(finish.metal, float(isMetal), presence);
+        if (f0Code >= 230u && f0Code <= 237u) {
+            finish.f0 = conductorF0(f0Code);
+            finish.customF0 = presence;
+            finish.reflectance = mix(finish.reflectance, 0.04f, presence);
+        } else {
+            finish.reflectance = mix(finish.reflectance, isMetal ? 0.04f : info.y, presence);
+        }
+        finish.porosity = mix(finish.porosity, info.z <= 64.5f / 255.f ? info.z * (255.f / 64.f) : 0.f, presence);
+        finish.scatter = mix(finish.scatter, saturate((info.z * 255.f - 65.f) / 190.f), presence);
+        finish.emission = info.w < 0.999f ? info.w * presence : 0.f;
+    }
+}
+
+inline float applyAutoSurface(thread Finish &finish, thread float3 &normal, float2 pixels, float2 uvLo, float2 uvHi,
+                              float2 size, float2 deltaX, float2 deltaY, float3 across, float3 down,
+                              texture2d<half> atlas, float3 centerRgb, uint material, float distance,
+                              float2 extent, float strength) {
+    if (material == 2u || material == 3u || material == 4u || material == 5u || material == 6u || material == 12u)
+        return 0.5f;
+    if (any(uvHi - uvLo < 4.f) || distance >= 30.f) return 0.5f;
+    float det = deltaX.x * deltaY.y - deltaX.y * deltaY.x;
+    if (abs(det) < 1.e-14f) return 0.5f;
+    float presence = (1.f - smoothstep(14.f, 30.f, distance))
+                   * (1.f - smoothstep(0.45f, 1.35f, max(extent.x * size.x, extent.y * size.y)));
+    if (presence <= 0.005f) return 0.5f;
+    float2 lo = (uvLo + 0.5f) / size, hi = (uvHi - 0.5f) / size;
+    float2 base = clamp(pixels / size, lo, hi);
+    float2 step = 0.48f / size;
+    constexpr float3 lumaW = float3(0.299f, 0.587f, 0.114f);
+    float lC = dot(centerRgb, lumaW);
+    float lL = dot(float3(atlas.sample(lightSampler, clamp(base - float2(step.x, 0.f), lo, hi), level(0)).rgb), lumaW);
+    float lR = dot(float3(atlas.sample(lightSampler, clamp(base + float2(step.x, 0.f), lo, hi), level(0)).rgb), lumaW);
+    float lU = dot(float3(atlas.sample(lightSampler, clamp(base - float2(0.f, step.y), lo, hi), level(0)).rgb), lumaW);
+    float lD = dot(float3(atlas.sample(lightSampler, clamp(base + float2(0.f, step.y), lo, hi), level(0)).rgb), lumaW);
+    float avg = 0.25f * (lL + lR + lU + lD);
+    float microHeight = saturate(0.5f + (lC - avg) * 2.2f);
+    float2 grad = clamp(float2(lR - lL, lD - lU), -0.45f, 0.45f);
+    float3 tangent = across * deltaY.y - down * deltaX.y;
+    float3 vertical = down * deltaX.x - across * deltaY.x;
+    float orientation = sign(det);
+    float3 tDir = tangent * rsqrt(max(1.e-18f, dot(tangent, tangent)));
+    float3 bDir = vertical * rsqrt(max(1.e-18f, dot(vertical, vertical)));
+    float matGain = material == 13u ? 0.22f : (material == 7u || material == 8u || material == 11u ? 0.34f : 0.44f);
+    float bump = presence * matGain * clamp(strength, 0.f, 1.5f);
+    normal = normalize(normal - (tDir * grad.x + bDir * grad.y) * (bump * orientation));
+    float groove = saturate(0.5f - microHeight);
+    finish.occlusion = mix(1.f, 1.f - groove * 0.18f, presence);
+    finish.roughness = clamp(finish.roughness + (groove * 0.12f - saturate(microHeight - 0.55f) * 0.08f) * presence, 0.08f, 1.f);
+    return mix(0.5f, microHeight, presence);
+}
+
+inline float3 surfaceLight(float3 pigment, float3 normal, float3 eye, float3 incoming, float3 lightColor, Finish finish,
+                           constant Environment &light, float daylight, float visibility) {
+    float facing = saturate(dot(normal, eye));
+    float incident = dot(normal, incoming);
+    float3 sum = eye + incoming;
+    float3 halfway = sum * rsqrt(max(dot(sum, sum), 1.e-6f));
+    float alignment = saturate(dot(normal, halfway));
+    float alpha = max(0.004f, finish.roughness * finish.roughness);
+    float divisor = alignment * alignment * (alpha * alpha - 1.f) + 1.f;
+    float distribution = alpha * alpha / max(1.e-6f, M_PI_F * divisor * divisor);
+    float scatter = finish.scatter * saturate(-incident) * (0.38f + 0.62f * powr(saturate(dot(eye, -incoming)), 3.f));
+    float3 metalBase = mix(pigment, finish.f0, finish.customF0);
+    float3 base = mix(float3(finish.reflectance), metalBase, finish.metal);
+    float3 fresnel = mix(base, float3(1.f), powr(1.f - saturate(dot(eye, halfway)), 5.f));
+    float geometry = max(0.08f, 4.f * mix(facing, 1.f, alpha * 0.5f) * mix(saturate(incident), 1.f, alpha * 0.5f));
+    float3 highlight = min(float3(1.2f), fresnel * distribution * saturate(incident) / geometry);
+    float specGain = mix(0.36f, 0.52f, finish.metal * finish.customF0);
+    return daylight * lightColor * (highlight * (specGain * visibility * light.look.material.z)
+            + pigment * scatter * (0.15f + visibility * 0.58f));
+}
+
+constant bool masked [[function_constant(1)]];
+
+struct Land {
+    half4 color [[color(0)]];
+    half4 geometry [[color(1), function_constant(writeGuides)]];
+    half4 albedo [[color(2), function_constant(writeGuides)]];
+    half4 receiver [[color(3), function_constant(dynamicLight)]];
+};
+
+inline float2 rainSlopes(float2 world, float time, float rain) {
+    float2 grid = world * 1.65f;
+    float2 slope = 0;
+    for (int row = -1; row <= 1; ++row) {
+        for (int column = -1; column <= 1; ++column) {
+            float2 cell = floor(grid) + float2(column, row);
+            float3 hash = fract(cell.xyx * float3(0.1031f, 0.1030f, 0.0973f));
+            hash += dot(hash, hash.yzx + 33.33f);
+            float3 random = fract((hash.xxy + hash.yzz) * hash.zyx);
+            float age = fract(time * 1.37f + random.z);
+            float2 delta = grid - cell - random.xy;
+            float distance = length(delta);
+            float front = distance - age * 0.88f;
+            float envelope = saturate(1.f - abs(front) * 6.f) * (1.f - age);
+            slope += delta * (envelope * sin(front * 34.f) / max(distance, 0.005f));
+        }
+    }
+    return slope * rain * 0.065f;
+}
+
+inline float rainExposure(float3 world, half sky, constant Environment &light, texture2d<float> roof) {
+    float2 grid = world.xz - light.fieldOrigin.xz;
+    float side = light.fieldOrigin.w;
+    float2 edge = min(grid, side - grid);
+    float height = roof.sample(texel, grid / side, level(0)).r;
+    return mix(smoothstep(0.87f, 1.f, float(sky)), step(height, ceil(world.y)),
+               smoothstep(0.f, 2.f, min(edge.x, edge.y)));
+}
+
+inline float2 surfaceWake(float3 world, float time, float distance, constant Motion &actors, half sky,
+                          constant Environment &light, texture2d<float> roof) {
+    if (distance >= 32.f) return 0.f;
+    float2 slope = 0;
+    for (uint index = 0; index < actors.count; ++index) {
+        MovingObject body = actors.objects[index];
+        if (body.position.w >= 0.f) continue;
+        float3 offset = world - body.position.xyz;
+        if (offset.y < -0.45f || offset.y > body.change.w + 0.35f || dot(offset.xz, offset.xz) > 25.f) continue;
+        float speed = length(body.change.xz);
+        float2 axis = body.change.xz / max(speed, 0.000001f);
+        float along = dot(offset.xz, axis);
+        float2 perpendicular = offset.xz - axis * along;
+        float radial = length(offset.xz);
+        float ring = (radial + body.position.w * 0.5f) * 12.f - time * 6.2f;
+        float2 bow = offset.xz / max(0.01f, radial) * sin(ring) * exp(-1.34f * radial);
+        float trail = length(perpendicular) - max(0.f, along) * 0.32f + body.position.w * 0.34f;
+        float2 wake = perpendicular / max(0.02f, length(perpendicular)) * sin(trail * 11.f)
+                    * exp(-4.f * abs(trail) - radial * 0.38f) * smoothstep(0.f, 0.7f, along);
+        float intensity = (speed * 5.7f + abs(body.change.y) * 3.3f) * actors.inverseTicks;
+        slope += (bow + wake) * (0.027f + 0.15f * saturate(intensity));
+    }
+    if (actors.weather.x > 0.f && distance < 16.f) {
+        float rain = actors.weather.x * rainExposure(world, sky, light, roof);
+        if (rain > 0.f) slope += rainSlopes(world.xz, time, rain) * (1.f - smoothstep(9.f, 16.f, distance));
+    }
+    return slope * (1.f - smoothstep(24.f, 32.f, distance));
+}
+
+inline float3 dispersedFocus(float2 bottom, float surfaceY, float depth, float time, float distance, half sky, float4 fringe,
+                             constant Environment &light, texture2d<half> water,
+                             constant Motion &actors, texture2d<float> roof);
+
+fragment Land opaque(Pixel input [[stage_in]], texture2d<half> atlas [[texture(0)]],
+                      texture2d<half> lightmap [[texture(4)]],
+                      texture3d<half, access::read> cells [[texture(12), function_constant(sampleCells)]],
+                      texture2d<half> water [[texture(1), function_constant(refractive)]],
+                      depth2d<float> mountains [[texture(16), function_constant(mountainShadows)]],
+                      texture2d<float> roof [[texture(13), function_constant(sampleRoof)]],
+                      texture2d<half> noise [[texture(15), function_constant(wetSurface)]],
+                      texture3d<half> field [[texture(11), function_constant(blockLights)]],
+                      constant View &view [[buffer(0)]], constant Environment &light [[buffer(5)]],
+                      constant Motion &motion [[buffer(11), function_constant(wakeCaustics)]],
+                      texture2d<half> normals [[texture(9), function_constant(useMaps)]],
+                      texture2d<half> specular [[texture(10), function_constant(useMaps)]],
+                      texture2d<half, access::read> blueNoise [[texture(17)]],
+                      depth2d<float> shadows [[texture(3)]]) {
+    float2 deltaX = dfdx(input.uv), deltaY = dfdy(input.uv);
+    float2 extent = max(sqrt(deltaX * deltaX + deltaY * deltaY), 1.e-9f);
+    float2 size = float2(atlas.get_width(), atlas.get_height());
+    float3 relative = input.world - view.eyeTime.xyz;
+    float3 across = dfdx(relative), down = dfdy(relative);
+    float3 normal = normalize(cross(across, down));
+    if (dot(normal, relative) > 0.f) normal = -normal;
+    float distance = length(relative);
+    float3 geometric = normal;
+    float2 sampleUV = input.uv;
+    if (useMaps && !masked && distance < 20.f)
+        sampleUV = parallaxUV(input.uv, input.uvBounds, deltaX, deltaY, across, down, relative, geometric,
+                              distance, normals, size, light.look.material.y);
+    float2 pixels = sampleUV * size;
+    float2 boundary = round(pixels);
+    float2 snapped = boundary + clamp((pixels - boundary) / (size * extent), -0.5f, 0.5f);
+    float2 uvLo = float2(input.uvBounds.x & 32767u, (input.uvBounds.x >> 16u) & 32767u) / 32768.f * size;
+    float2 uvHi = float2(input.uvBounds.y & 32767u, (input.uvBounds.y >> 16u) & 32767u) / 32768.f * size;
+    if (all(uvHi - uvLo >= 1.f)) snapped = clamp(snapped, uvLo + 0.5f, uvHi - 0.5f);
+    half4 surface = atlas.sample(surfaceSampler, snapped / size, gradient2d(deltaX, deltaY));
+    if (masked && surface.a < 0.5h) discard_fragment();
+    Finish finish = surfaceFinish(input.material);
+    float microHeight = 0.5f;
+    if (useMaps && distance < 56.f) {
+        float presence = (1.f - smoothstep(32.f, 56.f, distance)) * (1.f - smoothstep(0.8f, 2.f, max(extent.x * size.x, extent.y * size.y)));
+        if (presence > 0.f) applyMaps(finish, normal, sampleUV, deltaX, deltaY, across, down, normals, specular,
+                                     presence, light.look.material.y);
+    } else if (useSurface && !useMaps && !masked && distance < 30.f) {
+        microHeight = applyAutoSurface(finish, normal, pixels, uvLo, uvHi, size, deltaX, deltaY, across, down,
+                                       atlas, float3(surface.rgb), input.material, distance, extent, light.look.material.y);
+    }
+    if (useSurface) finish.roughness = clamp(finish.roughness * light.look.material.x, 0.06f, 1.f);
+    // Shadows from the sun and moon only modulate the sky part of the lightmap.
+    half3 pigment = surface.rgb * input.tint;
+    half3 color = pigment * sampleLighting(lightmap, input.blocklight, input.skylight);
+    color *= color;
+    half3 block = 0.h;
+    if (input.blocklight > 0.h) {
+        half3 sky = pigment * sampleLighting(lightmap, 0.f, input.skylight);
+        block = max(color - sky * sky, 0.h);
+        color -= block;
+    }
+    if (useMaps || useSurface) {
+        pigment *= half(sqrt(finish.occlusion));
+        color *= half(finish.occlusion);
+        block *= half(finish.occlusion);
+    }
+    half daylight = half(light.sunlight.w);
+    float puddle = 0;
+    if (wetSurface && light.haze.w && !light.settings.x && light.weather.y > 0.f && distance < 50.f &&
+        geometric.y > 0.7f && input.material != 5 && input.material != 12) {
+        float wet = rainExposure(input.world, input.skylight, light, roof) * light.weather.y *
+                    (1.f - smoothstep(34.f, 50.f, distance));
+        float basin = noise.sample(repeatLinear, input.world.xz * 0.024f, level(0)).r;
+        float detail = noise.sample(repeatLinear, input.world.xz * 0.095f, level(0)).r;
+        float macro = saturate((basin - 0.34f) * 2.6f);
+        float micro = saturate((detail - 0.32f) * 2.2f);
+        float crevice = (0.5f - microHeight) * 0.22f;
+        puddle = smoothstep(0.50f, 0.68f, macro * 0.62f + micro * 0.26f + crevice + wet * 0.24f - finish.porosity * 0.38f) * wet;
+        color *= half(1.f - wet * (0.18f + 0.31f * finish.porosity));
+        finish.roughness = mix(finish.roughness, 0.39f, wet * 0.54f);
+        finish.roughness = mix(finish.roughness, 0.067f, puddle);
+        if (puddle > 0.05f && distance < 16.f && light.weather.x > 0.f) {
+            float2 drops = rainSlopes(input.world.xz, view.eyeTime.w, light.weather.x * puddle);
+            normal = normalize(normal + float3(drops.x, 0, drops.y));
+        }
+    }
+    half3 ambient = color;
+    half4 lamp = 0.h;
+    half lampFade = 0.h;
+    if (input.material != 5 && input.blocklight > 0.h) {
+        if (blockLights && distance < 24.f) lamp = blockLight(input.world, geometric, light, field);
+        lampFade = saturate(lamp.w * 64.h) * half(1.f - smoothstep(20.f, 24.f, distance));
+        if (lamp.w < 0.001h) lamp = half4(half3(1.h, 0.7h, 0.36h) * input.blocklight, input.blocklight);
+    }
+    half outdoor = smoothstep(0.h, 0.2h, input.skylight);
+    if (light.haze.w) {
+        bool moonlit = light.sun.y < -0.015f && light.moonlight.w > 0.001f;
+        half3 baseDrop = shadowBaseDrop(light, moonlit);
+        half angle = half(dot(normal, light.sun.xyz));
+        bool foliage = (input.material >= 2 && input.material <= 4) || input.material == 6;
+        half diffuse = foliage ? 0.5h + 0.5h * abs(angle) : max(0.h, angle);
+        half strength = input.skylight * daylight;
+        half3 indirect = mix(half3(0.63h, 0.59h, 0.55h), half3(0.61h, 0.714h, 0.88h), half(normal.y) * 0.5h + 0.5h);
+        half3 exposure = mix(half3(1), indirect * half(light.look.lighting.y) + half3(light.sunlight.xyz) * diffuse * 0.79h, strength);
+        if (projectClouds && !moonlit) exposure *= input.transmission;
+        exposure *= mix(half(light.look.lighting.w), 1.h, input.skylight);
+        color *= exposure / (1.h + color * max(exposure - 1.h, 0.h));
+        float visibility = 1.f;
+        float local = 0.f;
+        if (distance < light.settings.y) {
+            float4 receiver = float4(relative + geometric * 0.095f, 1);
+            float3 point = (light.light * receiver).xyz;
+            float shadowRot = float(blueNoise.read(uint2(input.clip.xy) & 127u).r) * 6.2831853f;
+            float shadow = 1.f - sunlight(shadows, point, distance, light.look.lighting.z, shadowRot);
+            local = 1.f - smoothstep(0.78f, 1.f, distance / light.settings.y);
+            local *= 1.f - smoothstep(0.94f, 1.f, max(abs(point.x), abs(point.y)));
+            visibility -= shadow * local;
+            color *= 1.h - baseDrop * half(shadow * local) * (moonlit ? input.skylight : outdoor);
+        }
+        if (moonlit && input.skylight > 0.h) {
+            float3 moonDir = -light.sun.xyz;
+            half moonAngle = half(dot(normal, moonDir));
+            half moonDiffuse = foliage ? 0.5h + 0.5h * abs(moonAngle) : max(0.h, moonAngle);
+            half moonPower = input.skylight * half(light.moonlight.w);
+            half3 moonExposure = mix(half3(1.h), half3(0.78h, 0.86h, 1.02h) + half3(light.moonlight.rgb) * (1.28h * moonDiffuse),
+                                     moonPower * half(visibility));
+            color *= moonExposure / (1.h + color * max(moonExposure - 1.h, 0.h));
+        }
+        if (mountainShadows && visibility > 0.f && strength > 0.h) {
+            float cover = mountainCover(relative, light, mountains, local);
+            color *= 1.h - half3(0.57h, 0.51h, 0.4h) * half(cover * visibility) * input.skylight;
+            visibility *= 1.f - cover;
+        }
+        if (lamp.w > 0.h && strength > 0.h)
+            color = fillShadow(color, ambient, shadowFill(lamp, input.blocklight, 0.h, strength));
+        if (blockLights && (light.surface.z & Field::glass) && visibility > 0.f && distance < 24.f && strength > 0.h && angle > 0.h) {
+            float3 tint = throughMedia(input.world + geometric * 0.01f, light.sun.xyz, 24.f, light, cells, false);
+            float amount = (1.f - smoothstep(18.f, 24.f, distance)) * visibility * daylight * saturate(float(angle) * 2.f);
+            color *= half3(mix(float3(1), tint * tint, 0.8f * amount));
+        }
+        if (refractive && light.settings.x && visibility > 0.f && strength > 0.h && distance < 24.f && angle > 0.h) {
+            float3 grid = input.world + geometric * 0.04f - light.fieldOrigin.xyz;
+            if (all(grid >= 0.f) && all(grid < light.fieldOrigin.w) &&
+                uint(round(cells.read(uint3(grid)).a * 255.h)) == 3u) {
+                float top = roof.sample(texel, grid.xz / light.fieldOrigin.w, level(0)).r;
+                float depth = top - input.world.y - 0.12f;
+                if (depth > 0.05f && depth < 9.f) {
+                    float3 focus = dispersedFocus(input.world.xz, top, depth, view.eyeTime.w, distance, input.skylight,
+                                                  float4(9.f, 16.f, 0.52f, 0.015f), light, water, motion, roof);
+                    float fade = (1.f - smoothstep(16.f, 24.f, distance)) * (1.f - smoothstep(6.f, 9.f, depth));
+                    color *= 1.h + half3(0.5f * visibility * focus * (fade * exp(-0.18f * depth))) * strength * angle;
+                }
+            }
+        }
+        if ((useSurface || puddle > 0.f) && strength > 0.h && distance < 64.f) {
+            float energy = float(strength) * (1.f - smoothstep(40.f, 64.f, distance));
+            if (projectClouds) energy *= float(input.transmission);
+            color += half3(surfaceLight(float3(surface.rgb * surface.rgb), normal, -relative / max(0.001f, distance),
+                                        light.sun.xyz, light.sunlight.xyz, finish, light, energy, visibility));
+        } else if (moonlit && (useSurface || puddle > 0.f) && input.skylight > 0.h && distance < 64.f) {
+            float energy = float(input.skylight) * light.moonlight.w * 0.28f * (1.f - smoothstep(40.f, 64.f, distance));
+            color += half3(surfaceLight(float3(surface.rgb * surface.rgb), normal, -relative / max(0.001f, distance),
+                                        -light.sun.xyz, light.moonlight.rgb, finish, light, energy, visibility));
+        }
+    }
+    if (lamp.w > 0.h) {
+        half3 emission = lampContribution(block, pigment * pigment, lamp, 0.h, input.skylight * daylight, lampFade);
+        color = illuminateSurface(color, ambient, emission);
+    }
+    bool emissive = input.material == 5 || (useMaps && finish.emission > 0.f);
+    half alpha = 1.h;
+    if (dynamicLight && distance < light.localRange)
+        alpha = emissive ? emissiveAlpha : input.blocklight * blockAlphaScale;
+    if (useMaps && finish.emission > 0.f)
+        color = max(color, surface.rgb * surface.rgb * half(finish.emission * light.look.material.w));
+    if (input.material == 5) {
+        color = max(color, surface.rgb * surface.rgb * half(light.look.material.w));
+    }
+    if (!light.settings.x) {
+        color = half3(applyAerial(float3(color), relative, distance, 0.f, light.haze.rgb * light.haze.rgb, light));
+    }
+    Land result = {};
+    result.color = half4(sqrt(max(color, 0.h)), alpha);
+    if (dynamicLight)
+        result.receiver = half4(input.skylight, writeGuides ? half3(0.h) : pigment);
+    if (writeGuides) {
+        uint tag = uint(round(finish.roughness * 63.f)) | (finish.metal > 0.5f ? 64u : 0u)
+                 | (input.material == 2 || input.material == 4 || input.material == 6 ? 128u : 0u);
+        if (blockShadowing) {
+            result.geometry = half4(octEncode(half3(normal)), packLightLevels(input.blocklight, input.skylight, emissive),
+                                    half(puddle > 0.15f ? -distance : distance));
+        } else {
+            result.geometry = half4(half3(normal), half(puddle > 0.15f ? -distance : distance));
+        }
+        result.albedo = half4(pigment * pigment, half(tag) / 255.h);
+    }
+    return result;
+}
+
+inline Surface interpolate(device const Vertex *vertices, uint primitive, float2 barycentric) {
+    uint start = 4 * (primitive / 2);
+    uint offset = 3 * (primitive & 1);
+    float3 weights = float3(1.f - barycentric.x - barycentric.y, barycentric);
+    Surface result = {};
+    for (uint index = 0; index < 3; ++index) {
+        Surface surface = unpack(vertices[start + corners[offset + index]]);
+        result.uv += surface.uv * weights[index];
+        result.tint += surface.tint * half(weights[index]);
+        result.lightUV += surface.lightUV * half(weights[index]);
+    }
+    return result;
+}
+
+inline float2 slope(float2 coords, float distance, float time, float2 waves, texture2d<half> water) {
+    float2 second = (coords * 1.65f + time * float2(-0.65f, 0.95f)) / 64.f;
+    float2 value = waves * 0.42f;
+    value += (float2(water.sample(repeatLinear, second, level(0)).yz) * 2.f - 1.f) * 0.0285f;
+    float fine = 1.f - saturate((distance - 8.f) / 40.f);
+    if (fine > 0.01f) {
+        float2 rot = float2(coords.x * 0.8f - coords.y * 0.6f, coords.x * 0.6f + coords.y * 0.8f);
+        float2 ripple = (rot + time * float2(0.55f, -0.92f)) / 16.f;
+        float2 s = float2(water.sample(repeatLinear, ripple, level(0)).yz) * 2.f - 1.f;
+        float2 rSlope = float2(s.x * 0.8f + s.y * 0.6f, -s.x * 0.6f + s.y * 0.8f);
+        value += rSlope * (0.072f * fine);
+    }
+    return value * (1.f - saturate((distance - 20.f) / 90.f) * 0.72f);
+}
+
+inline bool covered(device const Vertex *vertices, uint primitive, float2 barycentric, device const uint *mask) {
+    Surface surface = interpolate(vertices, primitive, barycentric);
+    uint2 size = uint2(mask[0], mask[1]);
+    uint2 pixel = min(uint2(saturate(surface.uv) * float2(size)), size - 1);
+    uint address = pixel.y * size.x + pixel.x;
+    return (mask[2 + (address >> 5)] & (1u << (address & 31))) != 0;
+}
+
+[[intersection(triangle, triangle_data, instancing)]]
+bool foliage(uint instance [[instance_id]], uint geometry [[geometry_id]], uint primitive [[primitive_id]],
+             float2 barycentric [[barycentric_coord]], device const Geometry *bases [[buffer(0)]],
+             device const uint *mask [[buffer(1)]]) {
+    auto vertices = bases[instance].layer[geometry];
+    return (vertices[4 * (primitive / 2)].light & translucentRay) || covered(vertices, primitive, barycentric, mask);
+}
+
+[[intersection(triangle, triangle_data, instancing)]]
+bool lightFoliage(uint instance [[instance_id]], uint geometry [[geometry_id]], uint primitive [[primitive_id]],
+                  float2 barycentric [[barycentric_coord]], device const Geometry *bases [[buffer(0)]],
+                  device const uint *mask [[buffer(1)]]) {
+    auto vertices = bases[instance].layer[geometry];
+    uint lightBits = vertices[4 * (primitive / 2)].light;
+    uint material = (lightBits >> 19) & 31;
+    return !(lightBits & translucentRay) && !grass(material) && covered(vertices, primitive, barycentric, mask);
+}
+
+inline Hit hardwareTrace(ray path, instance_acceleration_structure scene,
+                         device const Geometry *bases, texture2d<half> atlas, Table table) {
+    intersector<triangle_data, instancing> tracer;
+    tracer.assume_geometry_type(geometry_type::triangle);
+    tracer.set_triangle_cull_mode(triangle_cull_mode::back);
+    auto result = tracer.intersect(path, scene, 255, table);
+    if (result.type == intersection_type::none) return {};
+    auto vertices = bases[result.instance_id].layer[result.geometry_id];
+    Surface surface = interpolate(vertices, result.primitive_id, result.triangle_barycentric_coord);
+    half4 pixel = atlas.sample(texel, surface.uv, level(0));
+    bool translucent = (vertices[4 * (result.primitive_id / 2)].light & translucentRay) != 0;
+    return {result.distance, pixel.rgb * surface.tint, translucent ? pixel.a : 1.h, surface.lightUV};
+}
+
+struct ModelVertex {
+    packed_float3 position;
+    uint color;
+    packed_float2 uv;
+    uint overlay;
+    short2 light;
+    uint normal;
+};
+
+struct ModelMaterial {
+    device const ModelVertex *vertices;
+    device const ushort *indices;
+    texture2d<half> image;
+    ushort indexBytes, channels;
+    uint count;
+};
+
+constant uint reflectedModel = 1u;
+constant uint shadowModel = 2u;
+struct ModelBox { float3 low, high; };
+struct ModelBounds { ModelBox reflection; uint shadowRows[32]; };
+
+inline uint2 shadowCell(float2 position) {
+    return uint2(clamp(position * 16.f + 16.f, 0.f, 31.f));
+}
+
+kernel void modelBounds(device const ModelMaterial *materials [[buffer(0)]],
+                        device ModelBounds &bounds [[buffer(1)]], constant uint &count [[buffer(2)]],
+                        constant float4x4 &sunView [[buffer(3)]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+    float3 mirrorLow = INFINITY, mirrorHigh = -INFINITY;
+    uint row = 0;
+    for (uint index = 0; index < count; ++index) {
+        device const ModelMaterial &material = materials[index];
+        float2 sunLow = INFINITY, sunHigh = -INFINITY;
+        for (uint vertexIndex = lane; vertexIndex < material.count; vertexIndex += 32) {
+            float3 point = material.vertices[vertexIndex].position;
+            if (material.channels & reflectedModel) {
+                mirrorLow = min(mirrorLow, point);
+                mirrorHigh = max(mirrorHigh, point);
+            }
+            if (material.channels & shadowModel) {
+                float2 projected = (sunView * float4(point, 1.f)).xy;
+                sunLow = min(sunLow, projected);
+                sunHigh = max(sunHigh, projected);
+            }
+        }
+        if (material.channels & shadowModel) {
+            constexpr float guard = 0.25f / 64.f;
+            uint2 low = shadowCell(simd_min(sunLow) - guard);
+            uint2 high = shadowCell(simd_max(sunHigh) + guard);
+            if (lane >= low.y && lane <= high.y) row |= (~0u << low.x) & (~0u >> (31u - high.x));
+        }
+    }
+    bounds.shadowRows[lane] = row;
+    mirrorLow = simd_min(mirrorLow);
+    mirrorHigh = simd_max(mirrorHigh);
+    if (!lane) bounds.reflection = {mirrorLow - 0.001f, mirrorHigh + 0.001f};
+}
+
+inline bool crosses(ray path, constant ModelBox &bounds) {
+    if (bounds.low.x > bounds.high.x) return false;
+    float3 inverse = 1.f / copysign(max(abs(path.direction), 1.e-8f), path.direction);
+    float3 first = (bounds.low.xyz - path.origin) * inverse;
+    float3 last = (bounds.high.xyz - path.origin) * inverse;
+    float3 entry = min(first, last), exit = max(first, last);
+    return max(max(entry.x, entry.y), max(entry.z, path.min_distance))
+        <= min(min(exit.x, exit.y), min(exit.z, path.max_distance));
+}
+
+inline Hit modelSample(device const ModelMaterial &material, uint primitive, float2 barycentric) {
+    float3 weights = float3(1.f - barycentric.x - barycentric.y, barycentric);
+    float2 uv = 0, illumination = 0;
+    half4 color = 0;
+    for (uint corner = 0; corner < 3; ++corner) {
+        uint element = primitive * 3 + corner;
+        uint vertexIndex = material.indexBytes == 2 ? uint(material.indices[element])
+                : reinterpret_cast<device const uint *>(material.indices)[element];
+        ModelVertex entry = material.vertices[vertexIndex];
+        uv += float2(entry.uv) * weights[corner];
+        illumination += float2(entry.light) * weights[corner];
+        color += half4(as_type<uchar4>(entry.color)) * (half(weights[corner]) / 255.h);
+    }
+    color *= material.image.sample(texel, uv, level(0));
+    return {0, color.rgb, color.a, half2(illumination / 255.f + 0.03125f)};
+}
+
+[[intersection(triangle, triangle_data)]]
+bool modelCutout(uint geometry [[geometry_id]], uint primitive [[primitive_id]], float2 barycentric [[barycentric_coord]],
+                 ray_data uint &channel [[payload]], device const ModelMaterial *materials [[buffer(0)]]) {
+    return (materials[geometry].channels & channel) && modelSample(materials[geometry], primitive, barycentric).opacity >= 0.5h;
+}
+
+inline float modelShadow(float3 origin, float3 sun, float2 projected, float distance, primitive_acceleration_structure models,
+                         ModelTable functions, constant ModelBounds &bounds) {
+    uint2 cell = shadowCell(projected);
+    if (distance >= 48.f || !(bounds.shadowRows[cell.y] & (1u << cell.x))) return 0;
+    ray path(origin, sun, 0.012f, 40.f);
+    intersector<triangle_data> tracer;
+    tracer.assume_geometry_type(geometry_type::triangle);
+    tracer.accept_any_intersection(true);
+    uint channel = shadowModel;
+    if (tracer.intersect(path, models, functions, channel).type == intersection_type::none) return 0;
+    return 1.f - smoothstep(36.f, 48.f, distance);
+}
+
+// Front-to-back, premultiplied like the raster glass pass. Only a translucent hit
+// continues the ray. Keep the same origin so the model and terrain distances agree.
+inline half4 traceOptics(ray path, float3 eye, instance_acceleration_structure scene,
+                         device const Geometry *bases, texture2d<half> atlas, texture2d<half> lightmap,
+                         Table table, primitive_acceleration_structure models,
+                         device const ModelMaterial *materials, ModelTable functions, constant ModelBounds &bounds,
+                         bool modelOnly) {
+    Hit model = {};
+    if (useModels) {
+        ray relative = path;
+        relative.origin -= eye;
+        if (crosses(relative, bounds.reflection)) {
+            intersector<triangle_data> tracer;
+            tracer.assume_geometry_type(geometry_type::triangle);
+            uint channel = reflectedModel;
+            auto result = tracer.intersect(relative, models, functions, channel);
+            if (result.type != intersection_type::none) {
+                model = modelSample(materials[result.geometry_id], result.primitive_id, result.triangle_barycentric_coord);
+                model.distance = result.distance;
+                model.opacity = 1.h;
+                path.max_distance = model.distance;
+            }
+        }
+        if (modelOnly && model.distance == 0.f) return {};
+    }
+    half4 layers = 0;
+    for (uint i = 0; i < 5; ++i) {
+        Hit hit = hardwareTrace(path, scene, bases, atlas, table);
+        if (hit.distance == 0.f) {
+            if (model.distance == 0.f) break;
+            hit = model;
+        } else if (modelOnly && hit.opacity == 1.h) {
+            return {};
+        }
+        if (hit.opacity > 0.h) {
+            half3 lit = hit.color * lightmap.sample(lightSampler, float2(hit.lightUV), level(0)).rgb;
+            layers += half4(lit, 1.h) * (hit.opacity * (1.h - layers.a));
+        }
+        if (layers.a >= 0.999h) break;
+        path.min_distance = hit.distance + 0.0005f;
+        if (path.min_distance >= path.max_distance) break;
+    }
+    return layers;
+}
+
+constant bool useRays [[function_constant(0)]];
+constant uint rate [[function_constant(2)]];
+constant bool waterOnly [[function_constant(10)]];
+
+inline half3 transmittedScene(float3 point, float3 direction, float range, float surfaceDepth,
+                              half3 initial, constant View &view, texture2d<half> scene,
+                              depth2d<float, access::read> depth, bool checkDepth) {
+    float4 clip = view.clip * float4(point + direction * range, 1);
+    if (clip.w < 0.01f) return initial;
+    float2 projected = clip.xy / clip.w;
+    float edge = max(abs(projected.x), abs(projected.y));
+    if (edge >= 1.f) return initial;
+    float2 uv = projected * float2(0.5f, -0.5f) + 0.5f;
+    if (checkDepth) {
+        uint2 pixel = min(uint2(uv * float2(depth.get_width(), depth.get_height())),
+                          uint2(depth.get_width(), depth.get_height()) - 1);
+        float behind = depth.read(pixel);
+        if (behind >= surfaceDepth || behind > clip.z / clip.w * 1.45f) return initial;
+    }
+    half3 sample = scene.sample(texel, uv, level(0)).rgb;
+    return mix(sample, initial, half(smoothstep(0.84f, 1.f, edge)));
+}
+
+inline float2 capillarySlope(float2 point, float time) {
+    float4 phase = point.x * float4(4.2f, 1.3f, -5.1f, 8.1f) + point.y * float4(1.6f, -5.7f, 6.8f, 3.2f)
+                 + time * float4(2.1f, 2.45f, -2.96f, 3.18f);
+    float4 wave = sin(phase) + 0.22f * sin(2.f * phase);
+    return float2(dot(wave, float4(0.055f, 0.013f, -0.020f, 0.023f)),
+                  dot(wave, float4(0.021f, -0.057f, 0.027f, 0.009f)));
+}
+
+inline float2 bentSun(float2 point, float depth, float time, float2 extraSlope, constant Environment &light, texture2d<half> water) {
+    float2 slope = (swell(point, time, water) * 0.42f + capillarySlope(point, time) + extraSlope) * light.look.water.z;
+    float3 normal = normalize(float3(slope.x, 1, slope.y));
+    float3 direction = refract(-light.sun.xyz, normal, 0.75f);
+    return direction.xz * (depth / max(0.1f, -direction.y));
+}
+
+constant float focusSpacing = 0.052f;
+
+// Wake slopes are given at the surface point and one spacing along X and Z.
+inline float sunFocus(float2 surface, float depth, float time, float2 wake, float2 wakeX, float2 wakeZ,
+                      constant Environment &light, texture2d<half> water) {
+    constexpr float spacing = focusSpacing;
+    float2 center = bentSun(surface, depth, time, wake, light, water);
+    float2 horizontal = bentSun(surface + float2(spacing, 0), depth, time, wakeX, light, water) - center;
+    float2 vertical = bentSun(surface + float2(0, spacing), depth, time, wakeZ, light, water) - center;
+    float area = abs((spacing + horizontal.x) * (spacing + vertical.y) - horizontal.y * vertical.x);
+    return clamp(spacing * spacing / max(area, 0.0006f), 0.25f, 3.f) - 1.f;
+}
+
+inline float focusSun(float2 bottom, float depth, float time, constant Environment &light, texture2d<half> water) {
+    float2 surface = bottom - bentSun(bottom, depth, time, float2(0.f), light, water);
+    return sunFocus(surface, depth, time, float2(0.f), float2(0.f), float2(0.f), light, water);
+}
+
+inline float focusSunWake(float2 bottom, float surfaceY, float depth, float time, float distance, half sky,
+                          constant Environment &light, texture2d<half> water,
+                          constant Motion &actors, texture2d<float> roof) {
+    float2 surface = bottom - bentSun(bottom, depth, time, float2(0.f), light, water);
+    constexpr float spacing = focusSpacing;
+    float2 wc = surfaceWake(float3(surface.x, surfaceY, surface.y), time, distance, actors, sky, light, roof) * 2.2f;
+    if (dot(wc, wc) < 1.e-8f) return sunFocus(surface, depth, time, float2(0.f), float2(0.f), float2(0.f), light, water);
+    surface = bottom - bentSun(bottom, depth, time, wc, light, water);
+    wc = surfaceWake(float3(surface.x, surfaceY, surface.y), time, distance, actors, sky, light, roof) * 2.2f;
+    float2 wx = surfaceWake(float3(surface.x + spacing, surfaceY, surface.y), time, distance, actors, sky, light, roof) * 2.2f;
+    float2 wy = surfaceWake(float3(surface.x, surfaceY, surface.y + spacing), time, distance, actors, sky, light, roof) * 2.2f;
+    return sunFocus(surface, depth, time, wc, wx, wy, light, water);
+}
+
+// The fringe holds the fade start, fade end, strength and spread of the color split.
+inline float3 dispersedFocus(float2 bottom, float surfaceY, float depth, float time, float distance, half sky, float4 fringe,
+                             constant Environment &light, texture2d<half> water,
+                             constant Motion &actors, texture2d<float> roof) {
+    float focus = wakeCaustics && distance < 32.f && (actors.count > 0u || actors.weather.x > 0.f)
+        ? focusSunWake(bottom, surfaceY, depth, time, distance, sky, light, water, actors, roof)
+        : focusSun(bottom, depth, time, light, water);
+    if (distance >= fringe.y || focus <= 0.1f) return focus;
+    float2 shift = light.sun.xz * (fringe.w * min(depth, 3.5f));
+    float3 split = float3(focusSun(bottom + shift, depth, time, light, water), focus,
+                          focusSun(bottom - shift, depth, time, light, water));
+    return mix(float3(focus), split, fringe.z * (1.f - smoothstep(fringe.x, fringe.y, distance)));
+}
+
+fragment half4 lake(Pixel input [[stage_in]], half4 previous [[color(0)]],
+                    texture2d<half> lightmap [[texture(4)]],
+                    depth2d<float, access::read> opaqueDepth [[texture(3)]], constant Environment &light [[buffer(5)]],
+                    depth2d<float> shadows [[texture(5)]],
+                    texture2d<half> panorama [[texture(6), function_constant(customTexture)]],
+                    texture2d<half> cloudLayers [[texture(7)]],
+                    texture2d<float> roof [[texture(13), function_constant(wakes)]],
+                    texture2d<half> snapshot [[texture(14), function_constant(refractive)]],
+                    texture2d<half, access::read> blueNoise [[texture(17)]],
+                    constant Motion &motion [[buffer(11), function_constant(wakes)]],
+                    uint lane [[thread_index_in_quadgroup]],
+                    constant View &view [[buffer(0)]], instance_acceleration_structure scene [[buffer(1)]],
+                    device const Geometry *bases [[buffer(3)]],
+                    Table table [[buffer(4), function_constant(useRays)]],
+                    primitive_acceleration_structure models [[buffer(7), function_constant(useModels)]],
+                    device const ModelMaterial *materials [[buffer(8), function_constant(useModels)]],
+                    ModelTable modelTable [[buffer(9), function_constant(useModels)]],
+                    constant ModelBounds &bounds [[buffer(10), function_constant(useModels)]],
+                    texture2d<half> atlas [[texture(0)]], texture2d<half> water [[texture(1)]]) {
+    half3 lighting = sampleLighting(lightmap, input.blocklight, input.skylight);
+    if (input.material == 15) {
+        if (light.settings.x == 0.f) discard_fragment();
+    } else if (!waterOnly && input.material != 1) {
+        half4 layer = atlas.sample(texel, input.uv, level(0));
+        if (layer.a == 0.h) discard_fragment();
+        half3 background = previous.rgb;
+        if (refractive && (input.material == 9 || input.material == 10)) {
+            float3 point = input.world - view.eyeTime.xyz;
+            float3 incident = normalize(point);
+            float3 normal = normalize(cross(dfdx(point), dfdy(point)));
+            if (dot(incident, normal) > 0.f) normal = -normal;
+            float3 direction = refract(incident, normal, 0.667f);
+            float keepPrev = smoothstep(0.004f, 0.025f, float(brightest(abs(background - snapshot.read(uint2(input.clip.xy)).rgb))));
+            half3 refractedBg = transmittedScene(point, direction, 0.18f, input.clip.z, background, view,
+                                                 snapshot, opaqueDepth, !light.settings.x);
+            background = mix(refractedBg, background, half(keepPrev));
+            float fresnel = waterFresnel(dot(-incident, normal));
+            half3 sky = half3(sqrt(reflectedSky(input.world, reflect(incident, normal), light, panorama, cloudLayers)));
+            background = mix(background, sky * input.skylight, half(fresnel * 0.68f));
+        }
+        return half4(mix(background, layer.rgb * input.tint * lighting, layer.a), 1.h);
+    }
+    float behind = light.settings.x == 0.f ? opaqueDepth.read(uint2(input.clip.xy)) : 0.f;
+    if (quad_all(input.clip.z <= behind)) return previous;
+    float3 incident = input.world - view.eyeTime.xyz;
+    float distance = length(incident);
+    incident /= distance;
+    float3 geomNormal = normalize(cross(dfdx(input.world), dfdy(input.world)));
+    if (dot(incident, geomNormal) > 0.f) geomNormal = -geomNormal;
+    float3 baseNormal = geomNormal;
+    if (softWater) {
+        float3 interpN = float3(input.smoothNormal);
+        float interpLen2 = dot(interpN, interpN);
+        if (interpLen2 > 1.e-4f) {
+            baseNormal = interpN * rsqrt(interpLen2);
+            if (dot(incident, baseNormal) > 0.f) baseNormal = -baseNormal;
+        }
+    }
+    float3 normal = baseNormal;
+    float upness = baseNormal.y;
+    float2 waves = swell(input.world.xz, view.eyeTime.w, water);
+    float3 base = waterBase(input.tint * lighting, light);
+    float range = waterRange(light);
+    bool horizontalSurface = geomNormal.y > 0.5f && light.haze.w && !light.settings.x;
+    float surfaceWeight = (light.haze.w && !light.settings.x)
+        ? (softWater ? smoothstep(-0.08f, 0.68f, upness) : float(geomNormal.y > 0.5f)) : 0.f;
+    bool surface = softWater ? (surfaceWeight > 0.01f) : horizontalSurface;
+    float fade = horizontalSurface ? smoothstep(range * 0.5f, range, distance) : 0.f;
+    float haze = (!atmospheric && surface) ? airHaze(distance, light.settings.w, light) * surfaceWeight : 0.f;
+    float3 distant = 0.f;
+    float cloudSun = projectClouds ? float(input.transmission) : 1.f;
+    if (fade > 0.f) distant = openWater(input.world, incident, base, float(input.skylight), waves * 0.11f, light, panorama, cloudLayers) * cloudSun;
+    if (quad_all(fade >= 1.f)) {
+        float3 waterOut = horizontalSurface ? applyAerial(distant, input.world - view.eyeTime.xyz, distance, 0.f,
+                                                          light.haze.rgb * light.haze.rgb, light)
+                                            : mix(distant, light.haze.rgb * light.haze.rgb, haze);
+        return half4(half3(sqrt(max(waterOut, 0.f))), 1.h);
+    }
+    base *= float(brightest(lighting));
+    float detail = smoothstep(0.f, 0.3f, dot(-incident, normal));
+    float2 micro = slope(input.world.xz, distance, view.eyeTime.w, waves, water);
+    float2 change = (waves * 0.11f + (micro - waves * 0.11f) * detail * light.look.material.y) * light.look.water.z;
+    if (refractive && abs(upness) > 0.6f && distance < 28.f) {
+        float weight = smoothstep(0.38f, 0.93f, dot(-incident, normal)) * (1.f - smoothstep(14.f, 28.f, distance));
+        change += capillarySlope(input.world.xz, view.eyeTime.w) * (weight * light.look.water.z);
+    }
+    if (wakes && distance < 32.f && abs(upness) > 0.6f)
+        change += surfaceWake(input.world, view.eyeTime.w, distance, motion, input.skylight, light, roof)
+                * detail * light.look.water.z;
+    float slopeMask = (softWater && !light.settings.x && geomNormal.y >= -0.05f)
+        ? smoothstep(0.985f, 0.35f, min(geomNormal.y, upness)) : 0.f;
+    float cascadeCrest = 0.f;
+    if (slopeMask > 0.001f) {
+        float3 downProj = float3(0.f, -1.f, 0.f) - baseNormal * (-upness);
+        float downLen = length(downProj);
+        float3 flowDown = downLen > 1.e-4f ? (downProj / downLen) : float3(0.f, -1.f, 0.f);
+        float3 flowSide = normalize(cross(baseNormal, flowDown));
+        float uSide = dot(input.world, flowSide);
+        float uDown = dot(input.world, flowDown);
+        float flowTime = view.eyeTime.w;
+        float cascadeFade = 1.f - smoothstep(28.f, 64.f, distance);
+        float3 sampleA = float3(water.sample(repeatLinear, float2(uSide / 1.9f, (uDown - flowTime * 3.4f) / 4.6f), level(0)).xyz);
+        float3 sampleB = float3(water.sample(repeatLinear, float2(uSide / 0.85f + 0.37f, (uDown - flowTime * 5.2f) / 2.3f), level(0)).xyz);
+        float crestA = (sampleA.x - 0.5f) * 6.25f;
+        float crestB = (sampleB.x - 0.5f) * 6.25f;
+        cascadeCrest = crestA * 0.45f + crestB * 0.75f;
+        float2 slopeA = sampleA.yz * 2.f - 1.f;
+        float2 slopeB = sampleB.yz * 2.f - 1.f;
+        float2 flowSlope = (slopeA * 0.24f + slopeB * 0.16f) * (light.look.water.z * cascadeFade);
+        float3 horizPerturb = float3(change.x, 0.f, change.y) * (1.f - slopeMask * 0.70f);
+        float3 flowPerturb = (flowSide * flowSlope.x + flowDown * flowSlope.y) * slopeMask;
+        normal = normalize(baseNormal + horizPerturb + flowPerturb);
+        if (dot(incident, normal) > -0.02f) normal = normalize(mix(normal, baseNormal, 0.65f));
+    } else {
+        normal = normalize(normal + float3(change.x, 0, change.y));
+    }
+    float weight = waterFresnel(dot(-incident, normal));
+    if (slopeMask > 0.001f) weight *= mix(1.f, 0.72f, slopeMask);
+    float3 direction = reflect(incident, normal);
+    half4 reflection = 0;
+    bool trace = useRays && normal.y > 0.f && weight >= 0.08f;
+    bool interior = refractive && light.settings.x && normal.y < -0.1f;
+    if (interior) {
+        float cosine = saturate(dot(-incident, normal));
+        weight = softWater ? (1.f - smoothstep(0.595f, 0.725f, cosine))
+                           : (1.f - smoothstep(0.642f, 0.681f, cosine));
+        trace = useRays && weight > 0.02f;
+    }
+    ushort donor = ushort(rate == 1 ? lane & 2u : 0u);
+    bool borrow = false;
+    if (rate) {
+        uint usable = uint(trace && !simd_is_helper_thread());
+        float3 other = quad_shuffle(direction, donor);
+        float agreement = dot(direction, other);
+        float limit = rate == 3 ? mix(0.9992f, 0.99998f, saturate(weight * 1.6f)) : 0.995f;
+        bool ready = quad_shuffle(usable, donor) != 0;
+        borrow = trace && donor != lane && ready && agreement > limit;
+    }
+    bool weakReflection = useModels && useRays && !trace && normal.y > 0.f;
+    if ((trace && !borrow) || weakReflection) {
+        reflection = traceOptics(ray(input.world, direction, 0.015625f, 96.f), view.eyeTime.xyz,
+                                 scene, bases, atlas, lightmap, table,
+                                 models, materials, modelTable, bounds, weakReflection);
+    }
+    if (rate) {
+        half4 sample = quad_shuffle(reflection, donor);
+        if (borrow) reflection = sample;
+    }
+    half3 reflected = reflection.rgb;
+    if (reflection.a < 1.h) {
+        half3 background = interior ? half3(base) * sqrt(0.24h)
+                : half3(sqrt(reflectedSky(input.world, direction, light, panorama, cloudLayers))) * input.skylight;
+        reflected += background * (1.h - reflection.a);
+    }
+    half3 transmitted = previous.rgb * previous.rgb;
+    half3 pigment = half3(base * base);
+    float edgeSoft = 1.f;
+    if (light.settings.x == 0.f) {
+        float inverseW = input.clip.w + view.inverse[2].w * (behind - input.clip.z);
+        float thickness = distance * max(0.f, input.clip.w / max(inverseW, 1.e-6f) - 1.f) * (2.f - light.look.water.x);
+        half pathLength = half(min(thickness, 256.f));
+        float verticalDepth = thickness * max(0.25f, -incident.y);
+        if (softWater && behind > 0.f) {
+            float contactEdge = smoothstep(0.0f, 0.36f, thickness);
+            float shallowEdge = smoothstep(0.0f, 0.14f, verticalDepth);
+            edgeSoft = contactEdge * mix(1.f, shallowEdge, smoothstep(0.20f, 0.80f, upness));
+        }
+        float refractSurface = softWater ? smoothstep(0.15f, 0.65f, upness) : float(horizontalSurface);
+        if (refractive && refractSurface > 0.01f && distance < 48.f && behind > 0.f) {
+            float3 refracted = refract(incident, normal, 0.75f);
+            float3 point = input.world - view.eyeTime.xyz;
+            float depth = min(8.f, thickness * max(0.f, -incident.y));
+            float reach = min(3.5f, depth / max(0.2f, -refracted.y));
+            float fade = (1.f - smoothstep(28.f, 48.f, distance)) * smoothstep(0.055f, 0.3f, -incident.y) * edgeSoft * refractSurface;
+            float keepPrev = smoothstep(0.004f, 0.025f, float(brightest(abs(previous.rgb - snapshot.read(uint2(input.clip.xy)).rgb))));
+            half3 sample = transmittedScene(point, refracted, reach, input.clip.z, previous.rgb, view, snapshot, opaqueDepth, true);
+            transmitted = mix(transmitted, sample * sample, half(fade * (1.f - keepPrev)));
+            if (light.sunlight.w > 0.f && depth > 0.04f) {
+                float causticVis = cloudSun;
+                if (light.settings.y > 0.f && distance < light.settings.y) {
+                    float3 hitRel = point + refracted * reach;
+                    float3 hitProj = (light.light * float4(hitRel + float3(0.f, 0.06f, 0.f), 1.f)).xyz;
+                    float edge = max(abs(hitProj.x), abs(hitProj.y));
+                    if (edge < 0.99f) {
+                        float cLocal = (1.f - smoothstep(0.78f, 1.f, distance / light.settings.y))
+                                     * (1.f - smoothstep(0.92f, 0.99f, edge));
+                        float sh = shadows.sample_compare(compareSun, hitProj.xy * float2(0.5f, -0.5f) + 0.5f, hitProj.z + 0.0005f);
+                        causticVis *= mix(1.f, sh, cLocal);
+                    }
+                }
+                if (causticVis > 0.02f) {
+                    float2 hitXZ = input.world.xz + refracted.xz * reach;
+                    float3 focus = dispersedFocus(hitXZ, input.world.y, depth, view.eyeTime.w, distance, input.skylight,
+                                                  float4(10.f, 18.f, 0.55f, 0.016f), light, water, motion, roof);
+                    transmitted *= 1.h + half3(0.46f * focus * (fade * causticVis * light.sunlight.w * exp(-depth * 0.30f))) * input.skylight;
+                }
+            }
+        } else if (!refractive) {
+            half caustic = saturate(dot(half2(change), half2(0.7h, -0.7h)) * 2.2h + 0.5h);
+            transmitted *= 1.h + caustic * caustic * 0.35h * exp(-pathLength * 0.18h) * input.skylight * half(light.sun.w * edgeSoft);
+        }
+        float3 waterAbs = float3(0.312f, 0.12f, 0.066f) * mix(float3(1.f), 1.f / biomeWaterRatio(light.waterTint), 0.55f);
+        half absRamp = softWater ? 0.52h : 0.35h;
+        half scatRamp = softWater ? 0.65h : 0.45h;
+        transmitted *= mix(half3(1), exp(-pathLength * half3(waterAbs)), smoothstep(0.h, absRamp, pathLength));
+        half scatterAmt = smoothstep(0.h, scatRamp, pathLength) * (0.14h + 0.65h * (1.h - exp(-pathLength * 0.168h)));
+        transmitted = mix(transmitted, pigment * 0.66h, scatterAmt);
+        float3 foamLight = mix(float3(0.18f, 0.24f, 0.32f), float3(0.95f, 0.96f, 0.98f), light.skyFactors.x)
+                         * mix(0.45f, 1.f, float(input.skylight));
+        if (horizontalSurface && upness > 0.90f && behind > 0.f && verticalDepth < 0.24f && distance < 36.f) {
+            float shoreBand = smoothstep(0.008f, 0.055f, verticalDepth) * (1.f - smoothstep(0.06f, 0.22f, verticalDepth));
+            float shoreA = (float(water.sample(repeatLinear, (input.world.xz + view.eyeTime.w * float2(0.45f, 0.25f)) / 14.f, level(0)).r) - 0.5f) * 6.25f;
+            float shoreB = (float(water.sample(repeatLinear, (input.world.xz - view.eyeTime.w * float2(0.30f, 0.42f)) / 6.f, level(0)).r) - 0.5f) * 6.25f;
+            float lace = smoothstep(0.35f, 1.45f, shoreA * 0.45f + shoreB * 0.65f + shoreBand * 0.55f);
+            float foamAlpha = lace * shoreBand * (1.f - smoothstep(18.f, 36.f, distance)) * (softWater ? 0.11f : 0.14f);
+            transmitted = mix(transmitted, half3(foamLight * foamLight), half(foamAlpha));
+        }
+        if (slopeMask > 0.02f && distance < 56.f) {
+            float plunge = behind > 0.f ? smoothstep(0.02f, 0.14f, thickness) * (1.f - smoothstep(0.18f, 0.55f, thickness)) : 0.f;
+            float steepMask = smoothstep(0.82f, 0.18f, geomNormal.y);
+            float fiber = smoothstep(0.45f, 1.75f, cascadeCrest);
+            float cascadeAlpha = fiber * (0.07f * steepMask + 0.09f * plunge) * slopeMask
+                               * edgeSoft * (1.f - smoothstep(24.f, 48.f, distance));
+            half3 mistColor = mix(pigment * 1.55h, half3(foamLight * foamLight), 0.72h);
+            transmitted = mix(transmitted, mistColor, half(cascadeAlpha));
+        }
+    } else {
+        if (interior && weight < 1.f) {
+            float3 refracted = refract(incident, normal, 1.3333f);
+            half3 sample = half3(sqrt(max(daylightSky(refracted, light, panorama), 0.f))) * input.skylight;
+            if (useRays && dot(refracted, refracted) > 0.5f) {
+                half4 window = traceOptics(ray(input.world, refracted, 0.018f, 48.f), view.eyeTime.xyz,
+                                           scene, bases, atlas, lightmap, table,
+                                           models, materials, modelTable, bounds, false);
+                sample = window.rgb + sample * (1.h - window.a);
+            }
+            transmitted = sample * sample;
+        }
+        transmitted = mix(transmitted, pigment, interior ? (softWater ? 0.044h : 0.052h) : (softWater ? 0.14h : 0.18h));
+    }
+    if (normal.y < -0.01f && !interior) weight = 0.f;
+    half shade = 0.h;
+    bool dayModel = light.sun.y > 0.015f && light.sunlight.w > 0.01f;
+    bool moonModel = light.sun.y < -0.015f && light.moonlight.w > 0.01f;
+    if (useModels && horizontalSurface && (dayModel || moonModel) && input.skylight > 0.h) {
+        float3 relative = input.world - view.eyeTime.xyz;
+        float3 receiver = (light.light * float4(relative, 1.f)).xyz;
+        float3 dir = moonModel ? -light.sun.xyz : light.sun.xyz;
+        float cast = modelShadow(relative, dir, receiver.xy, distance, models, modelTable, bounds);
+        if (cast > 0.f) {
+            float shadowRot = float(blueNoise.read(uint2(input.clip.xy) & 127u).r) * 6.2831853f;
+            float visible = sunlight(shadows, receiver, distance, light.look.lighting.z, shadowRot);
+            float weightDir = moonModel ? light.moonlight.w * 0.72f : light.sunlight.w;
+            shade = half(cast * visible * weightDir) * input.skylight;
+            half3 waterShadow = shade * (moonModel ? half3(0.56h, 0.50h, 0.40h) : half3(0.66h, 0.58h, 0.45h));
+            if (input.blocklight > 0.01h) {
+                half4 waterLamp = half4(half3(1.h, 0.70h, 0.36h) * input.blocklight, input.blocklight);
+                waterShadow /= 1.h + blockShadowWash(waterLamp, moonModel, half(light.sunlight.w), half(light.moonlight.w));
+            }
+            transmitted *= 1.h - waterShadow;
+        }
+    }
+    float reflectMix = saturate(weight * 0.92f * light.look.water.w) * mix(1.f, edgeSoft, 0.94f);
+    half3 color = mix(transmitted, reflected * reflected, half(reflectMix));
+    if (light.haze.w && normal.y > -0.01f) {
+        float3 sun = light.sun.xyz * sign(light.sun.y);
+        float baseRough = powr(0.035f + 0.04f * light.look.material.x, 4.f);
+        float roughness = slopeMask > 0.001f ? mix(baseRough, 0.055f, slopeMask) : baseRough;
+        float glint = min(waterLobe(normal, incident, sun, roughness) * weight * 0.35f * edgeSoft, 3.5f);
+        half3 glintTint = light.sun.y < 0.f ? half3(light.moonlight.rgb) * half(0.85f * light.moonlight.w)
+                                            : half3(1.4h, 1.1h, 0.65h) * half(light.sun.w);
+        color += glintTint * half(glint * light.look.material.z)
+               * smoothstep(0.15h, 0.85h, input.skylight) * (1.h - shade);
+    }
+    float3 blendedWater = mix(float3(color) * cloudSun, distant, fade);
+    if (surface) {
+        float3 aerialWater = applyAerial(blendedWater, input.world - view.eyeTime.xyz, distance, 0.f,
+                                         light.haze.rgb * light.haze.rgb, light);
+        blendedWater = mix(blendedWater, aerialWater, surfaceWeight);
+    } else {
+        blendedWater = mix(blendedWater, light.haze.rgb * light.haze.rgb, haze);
+    }
+    color = half3(blendedWater);
+    return half4(sqrt(max(color, 0.h)), 1.h);
+}

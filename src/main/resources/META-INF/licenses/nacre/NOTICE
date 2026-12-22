@@ -1,0 +1,10 @@
+Nacre includes adaptations of shader algorithms inspired by Mellow by TheCMK.
+Upstream project https://codeberg.org/TheCMK/mellow-shader
+
+The water, cloud, and blue-noise textures (textures/water.png, textures/clouds.png,
+textures/worley_perlin.bin, and textures/blue_noise.bin) are procedurally generated
+by tools/generate_noise.py.
+
+The water normals, reflections, absorption, highlights and atmosphere were adapted
+to RenderPearl, Sodium's compact terrain vertices and reversed depth in Vulkan and Metal.
+The original LICENSE and LICENSE-APACHE accompany this notice.
