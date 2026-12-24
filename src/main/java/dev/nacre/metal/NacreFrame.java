@@ -15,8 +15,13 @@ public final class NacreFrame {
     public static long read(GpuTexture texture) { return ((Image) texture).handle(); }
     public static long overwrite(GpuTexture texture) { return ((Image) texture).write(true); }
 
-    public static void swapDepth(GpuTexture a, GpuTexture b) {
+    public static void exchange(GpuTexture a, GpuTexture b) {
         ((Image) a).exchange((Image) b);
+    }
+
+    /** The first texture may take the memory of the second as soon as its depth is cleared. */
+    public static void lend(GpuTexture depth, GpuTexture spare) {
+        ((Image) depth).lend((Image) spare);
     }
 
     public static void interrupt(Runnable work) {

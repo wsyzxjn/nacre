@@ -8,17 +8,25 @@ struct Transfers {
 
     void finish() {
         if (!encoder) return;
+        gpu->deps.publish(encoder, MTLStageBlit, MTLStageVertex | MTLStageObject | MTLStageMesh);
         [encoder endEncoding];
         encoder = nil;
         touched.clear();
     }
 
     Compute copy(id<MTLResource> src, id<MTLResource> dst) {
+        auto& passes = *gpu->passes;
+        // Copies between other resources may overtake it.
+        if (passes.backdrop && (passes.backdrop->touches(src) || passes.backdrop->touches(dst))) {
+            finish();
+            passes.flush();
+        }
         if (!encoder) {
-            gpu->flushClears();
+            passes.settle();
             gpu->closeRender();
             gpu->deps.begin();
             encoder = checked([gpu->commands() computeCommandEncoder], nil, "Copy encoder");
+            encoder.label = @"Copies";
         }
         auto previous = touched.find(identity(src));
         if ((previous != touched.end() && previous->second) || touched.contains(identity(dst))) {

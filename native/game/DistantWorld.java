@@ -59,7 +59,7 @@ public final class DistantWorld {
     private DistantSession session;
     private ClientLevel sessionLevel;
     final DistantProjection.Coverage coverage = new DistantProjection.Coverage();
-    private long cachedMaskRevision;
+    private long cachedMaskRevision, openedMaskRevision;
     private DistantProjection.SectionMask cachedMask;
     private int uploadedStyleRevision = -1;
     private int logFrame;
@@ -152,7 +152,7 @@ public final class DistantWorld {
         DistantProjection.depthTransform(projection, distantProj, depthTransform);
 
         float nearEnd = client.options.getEffectiveRenderDistance() * 16f;
-        var mask = coverage.update(hiddenSections, visibility, eye, nearEnd, reach);
+        var mask = coverage.update(hiddenSections, visibility, eye, nearEnd, reach, distantClip);
         if (cachedMask != mask) {
             cachedMask = mask;
             if (maskBuf.capacity() < cachedMask.flags().length) {
@@ -160,6 +160,7 @@ public final class DistantWorld {
             }
             maskBuf.clear().put(cachedMask.flags()).flip();
             ++cachedMaskRevision;
+            if (coverage.opened()) openedMaskRevision = cachedMaskRevision;
         }
 
         // Build 224-byte DistantFrame uniform block.
@@ -201,22 +202,24 @@ public final class DistantWorld {
         }
 
         // 2. Half-resolution cached reprojection fast path (skips LOD traversal & sorting when valid!).
-        if (cfg.halfResolution() && MetalWorld.reproject(nativeHandle, frameBuf, cachedMaskRevision)) {
+        if (cfg.halfResolution() && MetalWorld.reproject(nativeHandle, frameBuf, cachedMaskRevision, openedMaskRevision)) {
             return;
         }
 
-        // 3. Full or refresh distant draw.
+        // 3. Full or refresh distant draw. The image may be for a camera other than the current one.
+        distantClip.set(0, frameBuf);
         float padX = 1.03f, padY = 1.03f;
         if (cfg.halfResolution() && targetWidth > 0 && targetHeight > 0) {
-            padX = (effW + 48f) / effW + 0.04f;
-            padY = (effH + 32f) / effH + 0.04f;
+            // Room for the camera to turn. The native side keeps an image of this size.
+            padX = (effW + 256f) / effW + 0.04f;
+            padY = (effH + 128f) / effH + 0.04f;
         }
 
         LongSet roots = new LongOpenHashSet(active.rootLod4);
         LongArrayList drawn = tracker.select(eye.x, eye.y, eye.z, rangeBlocks, cfg.detail(), focalPx,
                 roots, active.residency, DistantProjection.frustum(distantClip, padX, padY), cachedMask);
-        if (drawn.isEmpty()) return;
 
+        // An empty selection goes on as well, or the last image would stay.
         keysBuf = packLongs(keysBuf, drawn);
         MetalWorld.distant(nativeHandle, cfg.halfResolution(),
                 cachedMaskRevision, cachedMask.width(), cachedMask.height() * cachedMask.depth(), maskBuf,

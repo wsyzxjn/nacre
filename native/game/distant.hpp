@@ -40,17 +40,22 @@ static void distantBlend(MTL4RenderPipelineColorAttachmentDescriptor *state, boo
     state.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
 }
 
-static Pipeline distantPipeline(bool water, bool sky, uint flags) {
+static MTL4PipelineDescriptor *distantDescriptor(bool water, bool sky, uint flags) {
     auto desc = meshDescriptor(shader(@"dispatchDistant"), shader(@"emitDistant"));
     uint mask = cloudShadows | cloudReflections | terrainShadows | scatteringSky | otherWorld;
     desc.fragmentFunctionDescriptor = shader(@"shadeDistant", surfaceOptions(sky, flags & mask));
     desc.colorAttachments[0].pixelFormat = colorFormat;
 
     if (water) distantBlend(desc.colorAttachments[0], false);
-    return renderPipeline(desc);
+    return desc;
 }
 
 struct DistantRenderer {
+    // How much more than the screen an image shows, in its own pixels. DistantWorld.java selects sections for the same.
+    static constexpr uint marginX = 256, marginY = 128;
+    // How many blocks the eye may move away from that of an image. The depth of every pixel accounts for the parallax, but
+    // not for what appears behind an edge.
+    static constexpr float reach = 1.5f;
     Pipeline terrain, water;
     std::array<Pipeline, 4> resolve = {};
     Texture color, distantDepth, nextColor, nextDepth;
@@ -61,23 +66,26 @@ struct DistantRenderer {
     Buffer styleFaces, styleMeta, biomeColors;
     Texture atlas;
     Buffer stagedAtlas;
-    Texture sectionMask;
-    uint64_t maskVersion = 0;
+    // The sections that near terrain covers, in the last image and as of now. A half-finished image keeps its own.
+    Texture sectionMask, nextMask;
+    uint64_t maskVersion = 0, nextVersion = 0;
     uint maps = 0;
     uint width = 0, height = 0;
     vector<DistantCommand> commands;
-    DistantFrame cached = {}, staged = {};
+    // The camera of the image, of a new one that is still half done, and of the last frame.
+    DistantFrame cached = {}, staged = {}, shown = {};
+    double drawn = 0, stagedTime = 0;
     vector<uint64_t> pending, lastDrawnKeys;
     size_t split = 0;
     uint64_t started = 0, completed = 0, lastWork = 0;
-    uint64_t lastDraw = 0, lastRefresh = 0, reused = 0, refreshed = 0;
+    uint64_t lastDraw = 0, reused = 0, refreshed = 0;
     uint64_t uploadedMeshes = 0;
+    bool valid = false, stale = false, anchored = false;
 
     bool project(const DistantFrame &current, const DistantFrame &origin, simd_float4 bounds, simd_float4x4 &map) const {
-        if (current.settings.w != origin.settings.w || simd_any(current.sections != origin.sections) ||
-            current.eye.w != origin.eye.w) return false;
+        if (current.settings.w != origin.settings.w || current.eye.w != origin.eye.w) return false;
         auto shift = current.eye.xyz - origin.eye.xyz;
-        if (simd_length_squared(shift) > 0.25f) return false;
+        if (simd_length_squared(shift) > reach * reach) return false;
         auto prior = origin.clip;
         prior.columns[3] = simd_mul(prior, simd_make_float4(shift, 1.f));
         map = simd_mul(prior, simd_inverse(current.clip));
@@ -90,13 +98,23 @@ struct DistantRenderer {
         return true;
     }
 
-    void configure(bool sky, uint flags) {
-        terrain = distantPipeline(false, sky, flags);
-        water = distantPipeline(true, sky, flags);
+    simd_float2 share() const { return {float(width) / color.width, float(height) / color.height}; }
+
+    // The camera of an image that shows this view with a margin around it, and nothing of its jitter.
+    DistantFrame widened(DistantFrame frame, simd_float2 jitter) const {
+        for (auto &column : frame.clip.columns) column.xy = (column.xy - jitter * column.w) * share();
+        return frame;
+    }
+
+    void configure(Compilation &pipelines, bool sky, uint flags) {
+        pipelines.add(terrain, distantDescriptor(false, sky, flags));
+        pipelines.add(water, distantDescriptor(true, sky, flags));
     }
 
     DistantRenderer(bool sky, uint flags) {
-        configure(sky, flags);
+        Compilation pipelines;
+        configure(pipelines, sky, flags);
+        pipelines.finish();
     }
 
     void drainRetired() {
@@ -129,7 +147,7 @@ struct DistantRenderer {
         desc.usage = MTLTextureUsageShaderRead;
         atlas = [device newTextureWithDescriptor:desc];
         if (!atlas) throw std::runtime_error("Cannot allocate Nacre distant atlas texture");
-        lastRefresh = 0;
+        valid = false;
         split = 0;
     }
 
@@ -165,7 +183,7 @@ struct DistantRenderer {
             it->second = {buf, rec.opaque, rec.water};
             ++uploadedMeshes;
         }
-        if (affectsCached) lastRefresh = 0;
+        stale |= affectsCached;
         if (affectsCached || affectsPending) split = 0;
     }
 
@@ -174,15 +192,7 @@ struct DistantRenderer {
         meshes.clear();
         pending.clear();
         lastDrawnKeys.clear();
-        lastRefresh = 0;
-        split = 0;
-    }
-
-    void updateSectionMask(uint64_t revision, uint width, uint height, const uint8_t *flags) {
-        if (sectionMask && maskVersion == revision) return;
-        sectionMask = imageData(MTLPixelFormatR8Uint, width, height, flags, 1);
-        maskVersion = revision;
-        lastRefresh = 0;
+        valid = false;
         split = 0;
     }
 
@@ -268,37 +278,88 @@ struct DistantRenderer {
         return bounds;
     }
 
-    static constexpr float maxAge[] = {1.f / 20.f, 1.f / 24.f, 1.f / 30.f, 1.f / 30.f};
+    // In seconds, for an eye that moves and for one that only turns.
+    static constexpr float maxAge[] = {1.f / 20.f, 1.f / 24.f, 1.f / 30.f, 1.f / 30.f}, turningAge = 0.1f;
 
-    bool reuse(jlong host, const Renderer &renderer, float time, uint64_t sequence, uint quality,
-               DistantFrame frame, simd_float2 jitter, uint64_t maskRevision) {
+    // Shows the last image, moved along with the view. Returns false for a new one: at once if this one did not fit,
+    // otherwise for the next frame, and then leaves the camera of that image in place of the current one. It is drawn
+    // after the main pass, which would have to be interrupted for it.
+    bool reuse(jlong host, const Renderer &renderer, uint64_t sequence, uint quality,
+               DistantFrame &camera, simd_float2 jitter, uint64_t maskRevision, uint64_t openedRevision) {
         auto scene = renderer.color;
-        if (!color || !lastRefresh || maskVersion != maskRevision || lastDraw + 1 != sequence ||
-            width != (scene.width + 1) / 2 || height != (scene.height + 1) / 2) return false;
-        constexpr uint interval[] = {10, 8, 5, 4};
-        bool shadow = renderer.shadowDrawn;
-        auto age = std::abs(time - cached.settings.z);
-        if (split) {
-            if (!shadow || lastWork != lastDraw || age >= 2.f * maxAge[quality]) return false;
-        } else {
-            // With a fixed eye the projection is a rotation, without parallax.
-            bool sameEye = simd_all(frame.eye.xyz == cached.eye.xyz);
-            // Keep the two terrain refreshes from routinely landing on the same frame.
-            bool busy = shadow || renderer.backgroundDrawn;
-            if (sequence - lastRefresh >= (sameEye ? 24u : interval[quality]) + uint(busy) ||
-                age > (sameEye ? 0.1f : maxAge[quality]) + (busy ? 1.f / 60.f : 0.f)) return false;
+        // Near terrain that went away leaves a hole in the image.
+        if (maskVersion < openedRevision) {
+            valid = false;
+            split = 0;
         }
+        if (!color || !valid || lastDraw + 1 != sequence ||
+            width != (scene.width + 1) / 2 || height != (scene.height + 1) / 2) return false;
+        auto frame = camera;
         frame.settings.w = renderer.environment.settings.x;
         for (auto &column : frame.clip.columns) column.y = -column.y;
+        auto bounds = corners(scene, jitter);
         DistantResolve display{{}, frame.transform, uint(simd_any(jitter != 0.f))};
-        if (!project(frame, cached, corners(scene, jitter), display.clip)) return false;
+        if (!project(frame, cached, bounds, display.clip)) return false;
         Recording recording(host, true);
         drainRetired();
         composite(recording, renderer, display);
         ++reused;
+
+        // Where the camera will be some frames from now, if it goes on like this.
+        auto after = [&](float frames) {
+            auto next = frame;
+            for (uint column = 0; column < 4; ++column) next.clip.columns[column] += frames * (frame.clip.columns[column] - shown.clip.columns[column]);
+            next.eye.xyz += frames * (frame.eye.xyz - shown.eye.xyz);
+            return next;
+        };
+        bool leaving = !project(after(2.f), cached, bounds, display.clip);
+        double age = renderer.cadence.now - drawn;
+        bool shadow = renderer.shadowDrawn, turning = simd_all(frame.eye.xyz == cached.eye.xyz), due;
+        // Near terrain that came into view covers the image for the time being, and so do sections about to be replaced.
+        bool changed = stale || maskVersion != maskRevision;
+        float life = turning && !changed ? turningAge : maxAge[quality];
+        if (split) {
+            due = !shadow || lastWork != lastDraw || age >= 2.f * maxAge[quality];
+        } else {
+            // Keep the two terrain refreshes from routinely landing on the same frame.
+            bool busy = shadow || renderer.backgroundDrawn;
+            bool moved = simd_distance_squared(frame.eye.xyz, cached.eye.xyz) > 0.25f;
+            due = leaving || (moved && age >= Cadence::period) || age > life + (busy ? 1.f / 60.f : 0.f);
+        }
+        if (due) {
+            // The same camera again keeps still edges from flickering.
+            anchored = turning && !leaving;
+            auto next = cached;
+            if (anchored) {
+                for (auto &column : next.clip.columns) column.xy /= share();
+            } else {
+                // Halfway through its time the eye passes the place that it is for.
+                next = frame;
+                next.eye.xyz += 0.5f * Cadence::period / renderer.cadence.average * (frame.eye.xyz - shown.eye.xyz);
+                if (!project(frame, widened(next, jitter), bounds, display.clip)) next.eye = frame.eye;
+                next.clip = leading(frame.clip, shown.clip, 0.5f * life / renderer.cadence.average, [&](const simd_float4x4 &clip) {
+                    next.clip = clip;
+                    return project(frame, widened(next, jitter), bounds, display.clip);
+                });
+            }
+            camera.clip = next.clip;
+            camera.eye = next.eye;
+            for (auto &column : camera.clip.columns) column.y = -column.y;
+        }
+        shown = frame;
         lastDraw = sequence;
-        return true;
+        return !due;
     }
+
+    // One image to draw, with the camera and the sections that were in view when it was asked for.
+    struct Order {
+        DistantFrame frame;
+        simd_float2 jitter;
+        uint64_t sequence;
+        uint quality;
+        vector<uint64_t> keys;
+    };
+    std::optional<Order> waiting;
 
     void draw(const Recording &recording, const Renderer &renderer, float time, uint64_t sequence, bool halfResolution, uint quality,
               uint64_t maskRevision, uint maskW, uint maskH, const uint8_t *maskFlags,
@@ -312,34 +373,58 @@ struct DistantRenderer {
         if (width != nextWidth || height != nextHeight || bool(color) != halfResolution) {
             width = nextWidth;
             height = nextHeight;
-            color = direct ? nil : target(colorFormat, width + 48, height + 32);
+            color = direct ? nil : target(colorFormat, width + marginX, height + marginY);
             distantDepth = direct ? nil : target(MTLPixelFormatDepth32Float, color.width, color.height);
             nextColor = nextDepth = nil;
-            lastRefresh = 0;
+            valid = false;
             fprintf(stderr, "NACRE_DISTANT_TARGET %ux%u direct=%d storage=%lux%lu\n", width, height, direct,
                 (unsigned long)(direct ? width : color.width), (unsigned long)(direct ? height : color.height));
         }
-        updateSectionMask(maskRevision, maskW, maskH, maskFlags);
+        if (!nextMask || nextVersion != maskRevision) nextMask = imageData(MTLPixelFormatR8Uint, maskW, maskH, maskFlags, 1);
+        nextVersion = maskRevision;
         frame.settings.y = float(direct);
         frame.settings.z = time;
         frame.settings.w = renderer.environment.settings.x;
         for (auto &column : frame.clip.columns) column.y = -column.y;
-        DistantResolve display{{}, frame.transform, uint(simd_any(jitter != 0.f))};
-        bool shadowDrawn = renderer.shadowDrawn;
-        bool start = false, finish = false, anchored = false;
-        if (halfResolution && lastRefresh && lastDraw + 1 == sequence) {
-            auto bounds = corners(scene, jitter);
-            bool completing = split && !(shadowDrawn && lastWork == lastDraw);
-            finish = completing && !pending.empty() &&
-                     project(frame, staged, bounds, display.clip);
-            if (!finish && project(frame, cached, bounds, display.clip)) {
-                auto age = std::abs(time - cached.settings.z);
-                start = !completing && !shadowDrawn && quality < 3 && age < 2.f * maxAge[quality];
-                anchored = simd_all(frame.eye.xyz == cached.eye.xyz);
-            }
+        Order order = {frame, jitter, sequence, quality, {keys.begin(), keys.end()}};
+        if (halfResolution && lastDraw == sequence) {
+            waiting = std::move(order);
+            return;
         }
-        if (!finish) split = 0;
-        std::span<const uint64_t> activeKeys = finish ? std::span<const uint64_t>(pending) : keys;
+        DistantResolve display{{}, frame.transform, uint(simd_any(jitter != 0.f))};
+        if (render(recording, renderer, order, display.clip) && !direct) composite(recording, renderer, display);
+        shown = frame;
+    }
+
+    // Draws what this frame asked for but did not have to wait for.
+    void deliver(const Recording &recording, const Renderer &renderer) {
+        auto order = std::exchange(waiting, std::nullopt);
+        simd_float4x4 map;
+        if (order && order->sequence == lastDraw) render(recording, renderer, *order, map);
+    }
+
+    // Leaves the map from the screen to the new image, unless that is for the next frame.
+    bool render(const Recording &recording, const Renderer &renderer, const Order &order, simd_float4x4 &map) {
+        auto frame = order.frame;
+        auto sequence = order.sequence;
+        uint quality = order.quality;
+        bool direct = !color, shadowDrawn = renderer.shadowDrawn, later = lastDraw == sequence;
+        auto lastFrame = later ? sequence : sequence - 1;
+        bool start = false, finish = false, again = later && anchored;
+        double age = renderer.cadence.now - drawn;
+        if (!direct && valid && lastDraw == lastFrame) {
+            auto bounds = corners(renderer.color, order.jitter);
+            const auto &seen = later ? shown : order.frame;
+            bool completing = split && !(shadowDrawn && lastWork + 1 == sequence);
+            finish = completing && !pending.empty() && project(seen, staged, bounds, map);
+            start = !finish && later && !completing && !shadowDrawn && quality < 3 && age < 2.f * maxAge[quality];
+        }
+        if (!finish) {
+            split = 0;
+            sectionMask = nextMask;
+            maskVersion = nextVersion;
+        }
+        std::span<const uint64_t> activeKeys = finish ? pending : order.keys;
         collectOpaque(activeKeys);
         auto solidCount = commands.size();
         for (size_t index = activeKeys.size(); index > 0; --index) {
@@ -347,7 +432,10 @@ struct DistantRenderer {
             if (it != meshes.end() && it->second.water)
                 append(it->second.buffer.gpuAddress, it->second.opaque, it->second.water);
         }
-        if (commands.empty()) return;
+        if (commands.empty()) {
+            valid = false;
+            return false;
+        }
         heaps.makeResident();
         bool uploadedAtlas = stagedAtlas != nil;
         if (uploadedAtlas) {
@@ -373,7 +461,7 @@ struct DistantRenderer {
         auto batches = upload(commands);
         auto test = renderer.test;
         size_t first = finish ? split : 0, end = commands.size();
-        if (halfResolution) {
+        if (!direct) {
             start = start && commands.size() > 1;
             if (finish) {
                 frame = staged;
@@ -381,17 +469,14 @@ struct DistantRenderer {
                 std::swap(distantDepth, nextDepth);
                 ++completed;
                 split = 0;
-            } else if (anchored) {
+            } else if (again) {
                 frame.clip = cached.clip;
             } else {
-                simd_float2 scale = {float(width) / color.width, float(height) / color.height};
-                for (auto &column : frame.clip.columns) column.xy = (column.xy - jitter * column.w) * scale;
-                if (!start) {
-                    display.clip = matrix_identity_float4x4;
-                    display.clip.columns[0].x = scale.x;
-                    display.clip.columns[1].y = scale.y;
-                    display.clip.columns[3].xy = -jitter * scale;
-                }
+                frame = widened(frame, order.jitter);
+                map = matrix_identity_float4x4;
+                map.columns[0].x = share().x;
+                map.columns[1].y = share().y;
+                map.columns[3].xy = -order.jitter * share();
             }
             if (start) {
                 if (!nextColor) {
@@ -402,26 +487,27 @@ struct DistantRenderer {
                 for (const auto &batch : commands) faces += batch.count;
                 while (split + 1 < commands.size() && 2 * count < faces) count += commands[split++].count;
                 staged = frame;
-                pending.assign(keys.begin(), keys.end());
+                stagedTime = renderer.cadence.now;
+                pending = order.keys;
                 end = split;
                 ++started;
-                ++reused;
             } else {
                 cached = frame;
-                lastRefresh = finish ? lastWork : sequence;
+                drawn = finish ? stagedTime : renderer.cadence.now;
+                valid = true;
+                stale = false;
                 lastDrawnKeys.assign(activeKeys.begin(), activeKeys.end());
                 std::sort(lastDrawnKeys.begin(), lastDrawnKeys.end());
                 ++refreshed;
             }
             lastDraw = lastWork = sequence;
         }
-        auto encoder = direct ? recording.main(scene, renderer.depth, true, true) :
+        auto encoder = direct ? recording.main(renderer.color, renderer.depth, true, true) :
             begin(recording.command, start ? nextColor : color, start ? nextDepth : distantDepth, finish);
         encoder.label = @"Nacre distant";
-        [encoder barrierAfterQueueStages:MTLStageBlit | MTLStageDispatch
-                            beforeStages:uploadedAtlas ? (MTLStageObject | MTLStageMesh | MTLStageFragment)
-                                                       : (MTLStageObject | MTLStageMesh)
-            visibilityOptions:MTL4VisibilityOptionDevice];
+        // Everything else it reads comes from the CPU. A barrier before the mesh stage would make that wait for all fragments.
+        if (uploadedAtlas) [encoder barrierAfterQueueStages:MTLStageBlit beforeStages:MTLStageFragment
+                                          visibilityOptions:MTL4VisibilityOptionDevice];
         [encoder setDepthStencilState:test];
         hold(test);
         constants<MTLRenderStageObject>(frame.eye, 1);
@@ -449,12 +535,9 @@ struct DistantRenderer {
             bindBuffer<MTLRenderStageObject>(batches, 0, offset * sizeof(DistantCommand));
             drawMeshes(encoder, limit - offset);
         }
-        if (direct) {
-            recording.park();
-            return;
-        }
-        [encoder endEncoding];
-        composite(recording, renderer, display);
+        if (direct) recording.park();
+        else [encoder endEncoding];
+        return true;
     }
 
     void composite(const Recording &recording, const Renderer &renderer, const DistantResolve &frame) {

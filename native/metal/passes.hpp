@@ -3,6 +3,7 @@ namespace metal {
 constexpr auto stages = MTLRenderStageVertex | MTLRenderStageFragment;
 constexpr auto shading = MTLStageVertex | MTLStageFragment;
 constexpr int colorsMax = 4;
+constexpr unsigned vertexSlots = 16; // see Bindings.VERTICES
 
 struct Attachment {
     jlong image;
@@ -39,11 +40,14 @@ static bool stencilFormat(MTLPixelFormat format) {
 struct Targets {
     std::array<Surface, colorsMax> colors;
     Surface depth;
+    Texture beside; // the second output of a backdrop, which no other draw of the pass writes
     NSUInteger width = 0, height = 0;
 
-    bool matches(const Targets& next) const {
+    // Vanilla draws only know the first attachment. They may go on in a pass with more of them, which they leave alone.
+    bool covers(const Targets& next) const {
         if (depth.texture != next.depth.texture || width != next.width || height != next.height) return false;
-        for (int i = 0; i < colorsMax; i++) if (colors[i].texture != next.colors[i].texture) return false;
+        for (int i = 0; i < colorsMax; i++)
+            if (colors[i].texture != next.colors[i].texture && (!i || next.colors[i].texture)) return false;
         return true;
     }
 
@@ -65,6 +69,14 @@ struct Targets {
             out.loadAction = c.load;
             out.clearColor = c.rgba;
             out.storeAction = MTLStoreActionUnknown;
+            if (i) pass.supportColorAttachmentMapping = YES;
+        }
+        if (beside) {
+            pass.supportColorAttachmentMapping = YES;
+            auto out = pass.colorAttachments[1];
+            out.texture = beside;
+            out.loadAction = MTLLoadActionDontCare;
+            out.storeAction = MTLStoreActionStore;
         }
         auto format = depth.texture.pixelFormat;
         if (depth.texture && format != MTLPixelFormatStencil8) {
@@ -92,8 +104,21 @@ struct PassState {
     Buffer indices;
     int indexBytes = 2;
     std::vector<Surface> clears;
-    Texture backdrop;
-    std::function<void(Render)> stretch;
+    // A draw that fills a whole image. It waits for the next pass over the same one, which saves loading and storing it.
+    struct Backdrop {
+        Texture image, beside;
+        std::array<Texture, 2> sources;
+        std::function<void(Render)> draw;
+
+        bool reads(Texture texture) const {
+            return texture && std::any_of(sources.begin(), sources.end(), [&](Texture source) { return source && backing(source) == backing(texture); });
+        }
+        bool touches(id<MTLResource> object) const {
+            return object == backing(image) || (beside && object == backing(beside)) ||
+                   std::any_of(sources.begin(), sources.end(), [&](Texture source) { return source && object == backing(source); });
+        }
+    };
+    std::optional<Backdrop> backdrop;
     std::unordered_map<int, State> clearsByFormat;
     Depth clearDepth;
     std::array<Depth, 4> clearAspects{};
@@ -102,13 +127,15 @@ struct PassState {
     std::array<__unsafe_unretained id, 31> textures{};
     std::array<__unsafe_unretained id, 16> samplers{};
     std::array<MTLGPUAddress, 31> addresses{};
+    uint32_t vertexTextures = 0;
 
     void finish(const Targets* next = nullptr) {
         if (!encoder) return;
         for (int i = 0; i < colorsMax; ++i) {
             auto& c = current.colors[i];
             if (!c.texture) continue;
-            bool discard = next && next->colors[i].texture == c.texture && next->colors[i].load == MTLLoadActionClear;
+            bool discard = c.texture.storageMode == MTLStorageModeMemoryless ||
+                           (next && next->colors[i].texture == c.texture && next->colors[i].load == MTLLoadActionClear);
             [encoder setColorStoreAction:discard ? MTLStoreActionDontCare : MTLStoreActionStore atIndex:i];
         }
         auto& z = current.depth;
@@ -133,23 +160,26 @@ struct PassState {
         finish();
     }
 
-    void flush() {
+    void settle() {
         for (auto& item : clears) standalone(item);
         clears.clear();
-        if (backdrop) {
+    }
+
+    void flush() {
+        settle();
+        if (auto waiting = std::exchange(backdrop, std::nullopt)) {
             finish();
-            current.colors[0] = Surface(backdrop, MTLLoadActionDontCare);
+            current.colors[0] = Surface(waiting->image, MTLLoadActionDontCare);
+            current.beside = waiting->beside;
             current.dimensions();
             encoder = gpu->newPass(current.descriptor());
-            stretch(encoder);
-            stretch = {};
-            backdrop = nil;
+            waiting->draw(encoder);
             finish();
         }
     }
 
     void pending(Surface value) {
-        if (backdrop) flush();
+        if (backdrop && backdrop->touches(backing(value.texture))) flush();
         for (auto& item : clears) {
             if (item.texture != value.texture) continue;
             if (value.aspects & 2) item.z = value.z;
@@ -224,11 +254,13 @@ struct PassState {
         next.dimensions();
         auto w = next.width, h = next.height;
         bool full = !rect.x && !rect.y && rect.width == w && rect.height == h;
-        bool canStretch = backdrop && next.colors[0].texture == backdrop && next.colors[0].load == MTLLoadActionLoad &&
-                          !next.colors[1].texture && !next.colors[2].texture && !next.colors[3].texture;
-        if (canStretch) {
+        std::function<void(Render)> fill;
+        if (backdrop && next.colors[0].texture == backdrop->image && next.colors[0].load == MTLLoadActionLoad &&
+            !next.colors[1].texture && !next.colors[2].texture && !next.colors[3].texture && !backdrop->reads(next.depth.texture)) {
             next.colors[0].load = MTLLoadActionDontCare;
-            backdrop = nil;
+            next.beside = backdrop->beside;
+            fill = std::move(backdrop->draw);
+            backdrop.reset();
         }
         if (full) {
             for (auto& item : clears) {
@@ -249,7 +281,7 @@ struct PassState {
         bool colorClear = std::any_of(next.colors.begin(), next.colors.end(), [](auto& c) {
             return c.texture && c.load == MTLLoadActionClear;
         });
-        bool reuse = encoder && current.matches(next) && !colorClear && !canStretch;
+        bool reuse = encoder && current.covers(next) && !colorClear && !fill;
         bool resetZ = next.depth.texture && next.depth.load == MTLLoadActionClear;
         if (reuse && resetZ && stencilFormat(next.depth.texture.pixelFormat)) reuse = false;
         if (!reuse) {
@@ -261,10 +293,7 @@ struct PassState {
         [encoder setViewport:MTLViewport{0, 0, double(w), double(h), 0, 1}];
         [encoder setScissorRect:MTLScissorRect{0, 0, w, h}];
         if (reuse && resetZ) clearRect(encoder, next.depth, rect);
-        if (canStretch) {
-            stretch(encoder);
-            stretch = {};
-        }
+        if (fill) fill(encoder);
         [encoder setScissorRect:rect];
         [encoder setFrontFacingWinding:MTLWindingClockwise];
         [encoder setDepthBias:0 slopeScale:0 clamp:0];
@@ -278,6 +307,7 @@ struct PassState {
         addresses.fill(0);
         textures.fill(nil);
         samplers.fill(nil);
+        vertexTextures = 0;
         recording = true;
         return encoder;
     }
@@ -299,7 +329,8 @@ struct PassState {
                 Buffer source = get<Buffer>(object);
                 auto ptr = source.gpuAddress + extra;
                 if (ptr != addresses[i]) {
-                    gpu->use(encoder, source, shading, true, false);
+                    // Only geometry reads vertices. A copy into them need not wait for the fragments of the last frame.
+                    gpu->use(encoder, source, i >= vertexSlots ? MTLStageVertex : shading, true, false);
                     address(i, ptr);
                 }
                 break;
@@ -311,9 +342,12 @@ struct PassState {
             case 2: {
                 require(i < textures.size(), "Metal texture slot out of range");
                 Texture t = get<Texture>(object);
-                if (textures[i] == t) break;
+                // Only a texture the vertex shader reads may hold back geometry.
+                uint32_t early = extra ? 1u << i : 0u;
+                if (textures[i] == t && (vertexTextures & early) == early) break;
                 textures[i] = t;
-                gpu->image(encoder, t, shading, true, false);
+                vertexTextures = (vertexTextures & ~(1u << i)) | early;
+                gpu->image(encoder, t, early ? shading : MTLStageFragment, true, false);
                 [gpu->draws setTexture:t.gpuResourceID atIndex:i];
                 break;
             }
@@ -493,15 +527,22 @@ id<MTL4CommandBuffer> nacre_world(void* host, bool resumeMain) {
 }
 
 id<MTL4RenderCommandEncoder> nacre_main(void*, id<MTLTexture> color, id<MTLTexture> depth, bool load, bool loadDepth,
-                                      id<MTLTexture> geometry, id<MTLTexture> albedo, id<MTLTexture> receiver) {
+                                      id<MTLTexture> geometry, id<MTLTexture> albedo, id<MTLTexture> receiver,
+                                      id<MTLTexture> record, id<MTLTexture> slope) {
     Targets targets;
     targets.colors[0] = Surface(color, load ? MTLLoadActionLoad : MTLLoadActionDontCare);
     auto guides = load ? MTLLoadActionLoad : MTLLoadActionClear;
-    targets.colors[1] = Surface(geometry, guides);
-    targets.colors[2] = Surface(albedo, guides);
+    targets.colors[1] = record ? Surface(record, MTLLoadActionClear) : Surface(geometry, guides);
+    targets.colors[2] = record ? Surface(slope, MTLLoadActionClear) : Surface(albedo, guides);
     targets.colors[3] = Surface(receiver, guides);
     targets.depth = Surface(depth, loadDepth ? MTLLoadActionLoad : MTLLoadActionClear);
     targets.depth.aspects = 2;
-    return gpu->passes->start(targets, MTLScissorRect{0,0,color.width,color.height}, @"Nacre world", true);
+    return gpu->passes->start(targets, MTLScissorRect{0,0,color.width,color.height}, record ? @"Nacre water" : @"Nacre world", true);
 }
 void nacre_park(void*) { metal::gpu->passes->recording = false; }
+
+void nacre_backdrop(id<MTLTexture> image, id<MTLTexture> beside, id<MTLTexture> color, id<MTLTexture> depth,
+                    void (^draw)(id<MTL4RenderCommandEncoder>)) {
+    gpu->passes->flush();
+    gpu->passes->backdrop = PassState::Backdrop{image, beside, {color, depth}, draw};
+}

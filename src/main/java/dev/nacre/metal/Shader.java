@@ -64,6 +64,9 @@ final class Shader {
                 check(ctx, spvc_compiler_msl_add_resource_binding(compiler, mapping));
                 check(ctx, spvc_compiler_set_entry_point(compiler, module.entryPoint(), stage));
                 check(ctx, spvc_compiler_compile(compiler, out));
+                for (int i = 0; vertex && i < bindings.slots.length; ++i)
+                    if (spvc_compiler_msl_is_resource_used(compiler, stage, 0, bindings.slots[i].uniform().binding()))
+                        bindings.vertex |= 1L << i;
                 String name = spvc_compiler_get_cleansed_entry_point_name(compiler, module.entryPoint(), stage);
                 String text = MemoryUtil.memUTF8(out.get(0));
                 if (EXPORT) {

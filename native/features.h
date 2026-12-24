@@ -46,6 +46,7 @@ enum Bits : unsigned {
 }
 
 namespace Landscape {
-enum Part : unsigned { all, background, foreground, stationary, animated };
 enum : unsigned { windRange = 64 };
+// Which batches a draw selects. Those outside wind range neither move nor receive any light from nearby.
+enum Part : unsigned { still = 1u << 0, moving = 1u << 1, remote = 1u << 2, nearby = still | moving, all = nearby | remote };
 }

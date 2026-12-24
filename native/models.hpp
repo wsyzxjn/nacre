@@ -36,45 +36,89 @@ struct Models {
         uint count;
     };
     static_assert(sizeof(Material) == 32);
-    struct Slot {
+    // The entities of one frame, with their own copy of what the host overwrites in the next.
+    struct Set {
         Structure geometry;
-        Buffer scratch, bindings, bounds;
-        std::array<Pipeline, 3> states = {};
-        std::array<id<MTLIntersectionFunctionTable>, 3> tables = {};
+        Buffer store, scratch, bindings, bounds;
+        std::array<Pipeline, 5> states = {};
+        std::array<id<MTLIntersectionFunctionTable>, 5> tables = {};
+        vector<Texture> images;
     };
-    std::map<NacreSlot *, Slot> slots;
-    Slot *active = nullptr;
-    uint channels = 0;
+    // Frames on their way may still read the last three.
+    std::array<Set, 4> sets;
+    Set *active = nullptr;
+    uint current = 0, channels = 0;
+    View view = {};
+    simd_float4x4 sun = {};
+    double built = 0;
     ComputePipeline envelope;
 
-    void build(Command command, std::span<const ModelDraw> draws, const simd_float4x4 &light) {
+    // While the eye rests they only have to be as recent as the light that is traced against them.
+    void build(Command command, std::span<const ModelDraw> draws, const View &camera, const simd_float4x4 &light,
+               const Cadence &cadence, bool busy, double traced) {
+        if (draws.empty()) {
+            active = nullptr;
+            channels = 0;
+            return;
+        }
+        if (active && simd_all(camera.eyeTime.xyz == view.eyeTime.xyz) && simd_equal(light, sun) &&
+            !cadence.due(std::min(built, traced), busy)) {
+            resident(active->geometry);
+            resident(active->store);
+            resident(active->bindings);
+            resident(active->bounds);
+            for (Texture image : active->images) resident(image);
+            return;
+        }
+        view = camera;
+        sun = light;
+        built = cadence.now;
         channels = 0;
-        active = draws.empty() ? nullptr : &slots[flight];
-        if (!active) return;
-        auto &[geometry, scratch, bindings, bounds, states, tables] = *active;
+        current = (current + 1) % sets.size();
+        active = &sets[current];
+        auto &[geometry, store, scratch, bindings, bounds, states, tables, images] = *active;
+        images.clear();
         if (!envelope) envelope = computePipeline(@"modelBounds");
-        if (!bounds) bounds = allocate(2 * sizeof(simd_float4) + 32 * sizeof(uint));
+        if (!bounds) bounds = allocate(2 * sizeof(simd_float4) + 256 * 256 / 8); // see ModelBounds
         if (bindings.length < draws.size() * sizeof(Material)) {
             bindings = allocate(std::max(size_t(32), draws.size()) * sizeof(Material), true);
             tables = {};
         }
+        constexpr uint stride = 36;
+        auto place = [](size_t bytes) { return (bytes + 15) & ~size_t(15); };
+        size_t total = 0;
+        for (const auto &draw : draws) {
+            auto vertexBytes = size_t(draw.count / 6) * 4 * stride, indexBytes = size_t(draw.count) * draw.indexBytes;
+            if (draw.count % 6 || draw.vertexOffset + vertexBytes > ((__bridge Buffer)(void *)draw.vertices).length ||
+                draw.indexOffset + indexBytes > ((__bridge Buffer)(void *)draw.indices).length || (draw.indexBytes != 2 && draw.indexBytes != 4))
+                throw std::runtime_error("Invalid entity geometry");
+            total += place(vertexBytes) + place(indexBytes);
+        }
+        if (store.length < total) store = allocate(total + total / 2);
+        resident(store);
+        auto encoder = [command computeCommandEncoder];
+        encoder.label = @"Nacre entity structure";
+        [encoder barrierAfterQueueStages:MTLStageBlit | MTLStageDispatch beforeStages:MTLStageBlit
+            visibilityOptions:MTL4VisibilityOptionDevice];
+        size_t used = 0;
+        auto copy = [&](Buffer source, size_t offset, size_t bytes) {
+            [encoder copyFromBuffer:source sourceOffset:offset toBuffer:store destinationOffset:used size:bytes];
+            return store.gpuAddress + std::exchange(used, used + place(bytes));
+        };
         auto materials = static_cast<Material *>(bindings.contents);
         auto geometries = [NSMutableArray arrayWithCapacity:draws.size()];
         for (const auto &draw : draws) {
             auto vertices = (__bridge Buffer)(void *)draw.vertices;
             auto indices = (__bridge Buffer)(void *)draw.indices;
             auto image = (__bridge Texture)(void *)draw.image;
-            constexpr uint stride = 36;
             auto vertexBytes = size_t(draw.count / 6) * 4 * stride;
             auto indexBytes = size_t(draw.count) * draw.indexBytes;
-            if (draw.count % 6 || draw.vertexOffset + vertexBytes > vertices.length ||
-                draw.indexOffset + indexBytes > indices.length || (draw.indexBytes != 2 && draw.indexBytes != 4))
-                throw std::runtime_error("Invalid entity geometry");
             resident(vertices);
             resident(indices);
             resident(image);
-            auto positions = vertices.gpuAddress + draw.vertexOffset;
-            auto elements = indices.gpuAddress + draw.indexOffset;
+            images.push_back(image);
+            auto positions = copy(vertices, draw.vertexOffset, vertexBytes);
+            auto elements = copy(indices, draw.indexOffset, indexBytes);
             [geometries addObject:triangleGeometry(MTL4BufferRangeMake(positions, vertexBytes), stride,
                                                    MTL4BufferRangeMake(elements, indexBytes), draw.indexBytes, false)];
             channels |= draw.channels;
@@ -91,9 +135,8 @@ struct Models {
         if (!geometry) throw std::runtime_error("Entity acceleration structure allocation failed");
         resident(geometry);
         resident(scratch);
-        auto encoder = [command computeCommandEncoder];
         MTLStages producers = MTLStageAccelerationStructure | MTLStageDispatch;
-        [encoder barrierAfterQueueStages:MTLStageBlit | MTLStageDispatch beforeStages:producers
+        [encoder barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:producers
             visibilityOptions:MTL4VisibilityOptionDevice];
         resident(bounds);
         bindBuffer<computeStage>(bindings, 0);

@@ -13,7 +13,7 @@ struct Recording {
         flight = nacre_slot();
     }
     Encoder main(Texture color, Texture depth, bool load, bool loadDepth,
-                 Texture geometry = nil, Texture albedo = nil, Texture receiver = nil) const;
+                 Texture geometry = nil, Texture albedo = nil, Texture receiver = nil, Texture record = nil, Texture slope = nil) const;
     void park() const { nacre_park(host); }
 };
 
@@ -45,18 +45,20 @@ static Encoder worldTables(id<MTL4RenderCommandEncoder> encoder, bool mesh) {
 }
 
 Encoder Recording::main(Texture color, Texture depth, bool load, bool loadDepth,
-                        Texture geometry, Texture albedo, Texture receiver) const {
+                        Texture geometry, Texture albedo, Texture receiver, Texture record, Texture slope) const {
     resident(geometry);
     resident(albedo);
     resident(receiver);
-    auto encoder = nacre_main(host, color, depth, load, loadDepth, geometry, albedo, receiver);
+    for (Texture texture : {record, slope}) if (texture.storageMode != MTLStorageModeMemoryless) resident(texture);
+    auto encoder = nacre_main(host, color, depth, load, loadDepth, geometry, albedo, receiver, record, slope);
     if (!encoder) throw std::runtime_error("Nacre world encoder unavailable");
     return worldTables(encoder, true);
 }
 
 static Encoder renderEncoder(Command command, MTL4RenderPassDescriptor *pass, bool mesh) {
     for (NSUInteger index = 0; index < 5; ++index) resident(pass.colorAttachments[index].texture);
-    resident(pass.depthAttachment.texture);
+    Texture depth = pass.depthAttachment.texture;
+    if (depth.storageMode != MTLStorageModeMemoryless) resident(depth);
     auto encoder = nacre_render(command, pass);
     return worldTables(encoder, mesh);
 }
@@ -133,9 +135,10 @@ using ComputeEncoder = id<MTL4ComputeCommandEncoder>;
 using ComputePipeline = id<MTLComputePipelineState>;
 static constexpr auto computeStage = MTLRenderStages(0);
 
-static ComputeEncoder computePass(Command command, NSString *label = nil, MTLStages stages = MTLStageDispatch) {
+// The pass waits for all earlier work, unless nothing that is still on its way uses what it reads or writes.
+static ComputeEncoder computePass(Command command, NSString *label = nil, MTLStages stages = MTLStageDispatch, bool independent = false) {
     auto encoder = [command computeCommandEncoder];
-    [encoder barrierAfterQueueStages:MTLStageAll beforeStages:stages visibilityOptions:MTL4VisibilityOptionDevice];
+    if (!independent) [encoder barrierAfterQueueStages:MTLStageAll beforeStages:stages visibilityOptions:MTL4VisibilityOptionDevice];
     encoder.label = label;
     [encoder setArgumentTable:arguments(computeStage)];
     return encoder;

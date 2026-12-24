@@ -2,7 +2,8 @@ struct Resolve {
     float4x4 reprojection;
     float4x4 inverse;
     float4x4 cloudReprojection;
-    float4x4 fogMap;
+    float4x4 shadeMap;
+    float3x3 cloudMap, fogMap, glowMap;
     float4 size;
     float4 sun;
     float4 color, effects;
@@ -22,14 +23,6 @@ vertex ScreenPosition screen(uint index [[vertex_id]]) {
 }
 
 constexpr sampler smoothEdge(coord::normalized, address::clamp_to_edge, filter::linear);
-
-struct SceneDepth {
-    float value [[depth(any)]];
-};
-
-fragment SceneDepth seedDepth(ScreenPosition input [[stage_in]], depth2d<float, access::read> source [[texture(3)]]) {
-    return {source.read(uint2(input.position.xy))};
-}
 
 struct TerrainSample {
     half4 color [[color(0)]];
@@ -60,6 +53,7 @@ struct LightFrame {
     float4 offset;
     float4 sampling;
     // y: 1 for a light change, 2 after a field edit, 3 for a moving emitter.
+    // z: flags, see below.
     uint4 progress;
 };
 
@@ -67,18 +61,20 @@ constant bool indirectLight = (effects & Feature::indirectLight) != 0;
 constant bool nativeSvgf = multiBounce && !photo && !denoiseRays;
 constant bool bounceHistory = indirectLight && !denoiseRays && !nativeSvgf;
 constant bool readHistory = bounceHistory || nativeSvgf;
-constant bool reflectionModels = glossy && useModels;
 constant bool readGuides = multiBounce || glossy || blockShadowing;
-constant bool compositeGuides = multiBounce || blockShadowing;
 constant bool needsLightmap = dynamicLight || blockLights || blockShadowing;
 constant bool compositeAlbedo = multiBounce || (dynamicLight && writeGuides);
+constant bool castShadows = (effects & Feature::entityShadows) != 0;
+// For traceLight, whether there is a history of the bounced light and whether to include the shadows of entities.
+constant uint pastBounce = 1u, withCasts = 2u;
+// For applyLight, what belongs to this frame and not to that of the last trace.
+constant uint freshMirrors = 1u, freshCasts = 2u, directLight = 4u;
 
 struct LightSamples {
     half4 depthBounce [[color(0)]];
     half4 shadowDirect [[color(1)]];
-    half4 mirror [[color(2), function_constant(glossy)]];
-    half4 svgfGeo [[color(3), function_constant(nativeSvgf)]];
-    half2 svgfMoments [[color(4), function_constant(nativeSvgf)]];
+    half4 svgfGeo [[color(2), function_constant(nativeSvgf)]];
+    half2 svgfMoments [[color(3), function_constant(nativeSvgf)]];
 };
 
 inline float3 positionAt(float2 uv, float depth, constant View &view) {
@@ -362,33 +358,36 @@ inline float blockVisibility(float3 origin, float3 normal, float3 world, float2 
     return float(!obstructed(ray(origin, offset / span, 0.01f, reach), scene, table));
 }
 
-inline half upsampleShadow(texture2d<half> shadow, float2 uv, float eyeDepth) {
-    float2 size = float2(shadow.get_width(), shadow.get_height());
-    float2 position = uv * size - 0.5f;
-    int2 center = int2(floor(position + 0.5f));
-    int2 limit = int2(size) - 1;
-    float tolerance = 0.025f * eyeDepth + 0.02f;
-    float sum = 0.f, total = 0.f, closest = INFINITY;
-    half nearest = 1.h;
-    for (int dy = -1; dy <= 1; ++dy) {
-        for (int dx = -1; dx <= 1; ++dx) {
-            int2 coord = clamp(center + int2(dx, dy), int2(0), limit);
-            half4 tap = shadow.read(uint2(coord));
-            if (tap.b <= 0.h) continue;
-            float gap = abs(float(tap.b) * 24.f - eyeDepth);
-            if (gap < closest) {
-                closest = gap;
-                nearest = tap.r;
-            }
-            float ratio = gap / tolerance;
-            float2 delta = float2(center + int2(dx, dy)) - position;
-            float spatial = exp2(-0.65f * dot(delta, delta));
-            float weight = spatial / (1.f + ratio * ratio * ratio * ratio);
-            sum += float(tap.r) * weight;
-            total += weight;
-        }
+// The visibility of block light at a pixel, from the four samples around it that lie at its depth. The first argument holds
+// their visibility, the second their share of 24 blocks.
+inline half upsampleShadow(half4 visible, half4 depths, float2 position, float eyeDepth) {
+    half2 far = half2(fract(position - 0.5f));
+    half4 weights = half4(1.h - far.x, far.x, far.x, 1.h - far.x) * half4(far.y, far.y, 1.h - far.y, 1.h - far.y);
+    half4 gap = half4(abs(float4(depths) * 24.f - eyeDepth) / (0.025f * eyeDepth + 0.02f)), square = gap * gap;
+    weights = select(weights / (1.h + min(square, 100.h) * min(square, 100.h)), half4(0.h), depths <= 0.h);
+    half total = dot(weights, half4(1.h));
+    if (total > 1.e-3h) return dot(visible, weights) / total;
+    half least = min(min(gap.x, gap.y), min(gap.z, gap.w));
+    return gap.x == least ? visible.x : gap.y == least ? visible.y : gap.z == least ? visible.z : visible.w;
+}
+
+// Smooths the visibility along surfaces. Together with the filter above this spreads each sample over 0.75 pixels.
+kernel void smoothBlockShadow(texture2d<float, access::read> traced [[texture(0)]], texture2d<float, access::write> smooth [[texture(1)]],
+                              uint2 gid [[thread_position_in_grid]]) {
+    int2 limit = int2(smooth.get_width(), smooth.get_height()) - 1, here = int2(gid);
+    if (any(here > limit)) return;
+    float4 center = traced.read(gid);
+    float eyeDepth = center.b * 24.f, tolerance = 0.025f * eyeDepth + 0.02f, sum = center.r, total = 1.f;
+    for (int index = 0; center.b > 0.f && index < 9; ++index) {
+        int2 offset = int2(index % 3, index / 3) - 1;
+        if (all(offset == 0)) continue;
+        float4 other = traced.read(uint2(clamp(here + offset, int2(0), limit)));
+        float ratio = abs(other.b * 24.f - eyeDepth) / tolerance;
+        float weight = other.b <= 0.f ? 0.f : (any(offset == 0) ? 0.324f : 0.105f) / (1.f + ratio * ratio * ratio * ratio);
+        sum += other.r * weight;
+        total += weight;
     }
-    return total > 1.e-3f ? half(sum / total) : nearest;
+    smooth.write(float4(sum / total, center.b, 0.f, 0.f), gid);
 }
 
 inline float blockShare(half packed, texture2d<half> lightmap) {
@@ -472,12 +471,22 @@ kernel void traceBlockShadow(constant View &view [[buffer(0)]],
     if (!traced) {
         result = float4(saturate(prior / total), saturate(past / 256.f), depthNorm, 1.f);
     } else {
-        float visible = blockVisibility(origin, normal, view.eyeTime.xyz + point, pixelPos,
-                                        floor(frame.sampling.z / float(period)), light, emitters, scene, table);
-        if (visible >= 0.f) {
+        // The next trace may be a few frames away. A place that has just come into view starts with several rays, or its noise
+        // would last for that much longer.
+        uint rays = photo ? 1u : past < 1.f ? 4u : past < 7.f ? 2u : 1u;
+        float phase = floor(frame.sampling.z / float(period)), visible = 0.f, found = 0.f;
+        for (uint index = 0; index < rays; ++index) {
+            float seen = blockVisibility(origin, normal, view.eyeTime.xyz + point, pixelPos, phase + 256.f * float(index),
+                                         light, emitters, scene, table);
+            if (seen < 0.f) break;
+            visible += seen;
+            found += 1.f;
+        }
+        if (found > 0.f) {
+            visible /= found;
             float cap = photo ? 256.f : frame.progress.y == 2u ? 3.f : 24.f;
-            float count = total > 0.01f ? min(past + 1.f, cap) : 1.f;
-            if (total > 0.01f) visible = mix(prior / total, visible, 1.f / count);
+            float count = total > 0.01f ? min(past + found, cap) : found;
+            if (total > 0.01f) visible = mix(prior / total, visible, found / count);
             result = float4(saturate(visible), saturate(count / 256.f), depthNorm, 1.f);
         }
     }
@@ -493,7 +502,6 @@ fragment LightSamples traceLight(ScreenPosition input [[stage_in]], constant Vie
                                 constant LightFrame &frame [[buffer(2)]], device const Geometry *bases [[buffer(3)]],
                                 Table table [[buffer(4)]], constant Environment &light [[buffer(5)]],
                                 primitive_acceleration_structure models [[buffer(7), function_constant(useModels)]],
-                                device const ModelMaterial *materials [[buffer(8), function_constant(reflectionModels)]],
                                 ModelTable modelTable [[buffer(9), function_constant(useModels)]],
                                 constant ModelBounds &bounds [[buffer(10), function_constant(useModels)]],
                                 device atomic_uint *shadowState [[buffer(13), function_constant(blockShadowing)]],
@@ -509,9 +517,6 @@ fragment LightSamples traceLight(ScreenPosition input [[stage_in]], constant Vie
                                 texture2d<half, access::read> prevMoments [[texture(22), function_constant(nativeSvgf)]],
                                 texture2d<half> geometry [[texture(9), function_constant(readGuides)]],
                                 texture2d<half> albedo [[texture(10), function_constant(readGuides)]],
-                                texture2d<half, access::read> blueNoise [[texture(15), function_constant(glossy)]],
-                                texture2d<half> source [[texture(18), function_constant(glossy)]],
-                                Table mirrors [[buffer(14), function_constant(glossy)]],
                                 depth2d<float> shadows [[texture(3)]], texture2d<half> lightmap [[texture(4)]]) {
     float2 texelSize = frame.sampling.xy;
     float2 uv = (floor(input.uv / texelSize) + 0.5f) * texelSize;
@@ -558,7 +563,7 @@ fragment LightSamples traceLight(ScreenPosition input [[stage_in]], constant Vie
                 visibility -= extra;
             }
         }
-        if (useModels && (light.surface.y & (Feature::entityShadows | Feature::playerShadows)) && cosine > 0.03f && visibility > 0.01f) {
+        if (useModels && (frame.progress.z & withCasts) && cosine > 0.03f && visibility > 0.01f) {
             float cast = visibility * modelShadow(point + normal * 0.008f, lightDir, receiver.xy, distance, models, modelTable, bounds);
             extra += cast;
             visibility -= cast;
@@ -576,38 +581,9 @@ fragment LightSamples traceLight(ScreenPosition input [[stage_in]], constant Vie
     LightSamples output = {};
     float roughness = 0.8f, metal = 0.f;
     if (terrain && distance < 40.f) {
-        half4 pigment = albedo.sample(texel, uv, level(0));
-        uint tag = uint(round(pigment.w * 255.h));
+        uint tag = uint(round(albedo.sample(texel, uv, level(0)).w * 255.h));
         roughness = float(tag & 63u) / 63.f;
         metal = float((tag >> 6) & 1u);
-        if (glossy && roughness < 0.58f) {
-            float3 incident = normalize(point);
-            float3 direction = reflect(incident, normal);
-            uint bnFrame = uint(frame.sampling.z);
-            uint2 bnPos = (uint2(input.position.xy) + uint2(bnFrame * 37u, bnFrame * 73u)) & 127u;
-            float2 dither = float2(blueNoise.read(bnPos).rg);
-            float3 tangent = normalize(cross(abs(normal.y) > 0.95f ? float3(1,0,0) : float3(0,1,0), normal));
-            float3 perturb = tangent * (dither.x - 0.5f) + cross(normal, tangent) * (dither.y - 0.5f);
-            direction = normalize(direction + perturb * roughness * roughness * 0.9f);
-            if (dot(direction, normal) > 0.f) {
-                half4 layers = traceOptics(ray(origin, direction, 0.01f, 48.f), view.eyeTime.xyz,
-                                           scene, bases, atlas, lightmap, mirrors,
-                                           models, materials, modelTable, bounds, false);
-                half3 mirror = layers.rgb;
-                if (layers.a < 1.h) {
-                    float3 haze = otherWorld && !light.haze.w ? nonOverworldSky(direction, light, false) : light.haze.rgb * light.haze.rgb;
-                    float3 overcast = light.haze.w ? mix(haze, skyLight(direction.y, dot(direction, light.sun.xyz), light), light.sun.w) : haze;
-                    half brightness = saturate(2.5h * brightest(source.sample(texel, uv, level(0)).rgb));
-                    mirror += half3(sqrt(mix(haze, overcast, saturate(direction.y)))) * (brightness * (1.h - layers.a));
-                }
-                float facing = 1.f - saturate(dot(-incident, normal));
-                float puddle = float(surface.w < 0.h);
-                float fresnel = mix(mix(0.04f, 0.8f, metal), 1.f, powr(facing, 5.f));
-                float amount = (1.f - smoothstep(24.f, 40.f, distance)) * (1.f - smoothstep(0.32f, 0.58f, roughness));
-                amount *= (0.56f + 0.18f * puddle) * (fresnel + puddle * 0.12f) * light.look.material.z;
-                output.mirror = half4(mirror * mix(half3(1), sqrt(pigment.rgb), half(metal)), half(saturate(amount)));
-            }
-        }
     }
     if (multiBounce && distance < 24.f) {
         float strength = (1.f - smoothstep(16.f, 24.f, distance)) * 0.28f;
@@ -618,7 +594,7 @@ fragment LightSamples traceLight(ScreenPosition input [[stage_in]], constant Vie
         bool traced = true;
         uint period = 1u;
         if (nativeSvgf) {
-            if (frame.offset.w > 0.5f && frame.progress.z != 0u) {
+            if (frame.offset.w > 0.5f && (frame.progress.z & pastBounce)) {
                 float3 relative = point + frame.offset.xyz;
                 float4 prevClip = frame.previous * float4(relative, 1.f);
                 if (prevClip.w > 0.f && all(abs(prevClip.xy) < prevClip.w)) {
@@ -705,6 +681,112 @@ fragment LightSamples traceLight(ScreenPosition input [[stage_in]], constant Vie
     output.depthBounce = half4(half(eyeDepth), half3(indirect));
     output.shadowDirect = half4(half(extra), half3(direct));
     return output;
+}
+
+// Where entities may cast a shadow. A shader that traces rays is slow even for pixels that need none, so this comes first and
+// leaves a depth that keeps it away from them.
+struct MarkPosition {
+    float4 position [[position]];
+    float2 uv [[center_no_perspective]];
+    float3 place [[center_no_perspective]]; // on the sun map, without what the depth adds
+};
+
+struct Mark { float depth [[depth(any)]]; };
+
+vertex MarkPosition markScreen(uint index [[vertex_id]], constant float4x4 &onSunMap [[buffer(0)]]) {
+    float2 point = float2(index == 1 ? 3 : -1, index == 2 ? 3 : -1);
+    float4 clip = float4(point, 0, 1);
+    return {clip, point * float2(0.5f, -0.5f) + 0.5f, (onSunMap * clip).xyw};
+}
+
+fragment Mark markCast(MarkPosition input [[stage_in]], constant float4x4 &onSunMap [[buffer(1)]],
+                       constant ModelBounds &bounds [[buffer(10)]], depth2d<float> depth [[texture(1)]]) {
+    float sample = depth.sample(texel, input.uv, level(0));
+    float3 place = input.place + onSunMap[2].xyw * sample;
+    return {float(place.z * 48.f > 1.f && shadowed(place.xy / place.z, bounds))};
+}
+
+// The shadows of the player and of other entities in the light of the sun or the moon. While the eye moves, so does that of
+// the player, and its sharp edges cannot wait like the rest of the light.
+fragment half4 traceCast(ScreenPosition input [[stage_in]], constant View &view [[buffer(0)]],
+                         constant LightFrame &frame [[buffer(2)]], constant Environment &light [[buffer(5)]],
+                         primitive_acceleration_structure models [[buffer(7)]], ModelTable modelTable [[buffer(9)]],
+                         constant ModelBounds &bounds [[buffer(10)]], depth2d<float> depth [[texture(1)]],
+                         depth2d<float> shadows [[texture(3)]], texture2d<half> geometry [[texture(9), function_constant(readGuides)]]) {
+    float2 uv = (floor(input.uv / frame.sampling.xy) + 0.5f) * frame.sampling.xy;
+    float sample = depth.sample(texel, uv, level(0));
+    float3 point = positionAt(uv, sample, view);
+    float distance = length(point);
+    half4 surface = 0.h;
+    if (readGuides) surface = geometry.sample(texel, uv, level(0));
+    float3 normal;
+    if (readGuides && matchesTerrain(surface.w, distance)) {
+        normal = blockShadowing ? octDecode(float2(surface.xy)) : normalize(float3(surface.xyz));
+    } else {
+        float3 axis = cross(derivativeAt(uv, float2(frame.sampling.x, 0), point, depth, view),
+                            derivativeAt(uv, float2(0, frame.sampling.y), point, depth, view));
+        if (dot(axis, axis) < 1.e-18f) return 0.h;
+        normal = normalize(axis);
+    }
+    if (dot(normal, point) > 0.f) normal = -normal;
+    float3 direction = light.sun.y < 0.f ? -light.sun.xyz : light.sun.xyz;
+    if (dot(normal, direction) <= 0.03f) return 0.h;
+    float3 receiver = (light.light * float4(point + normal * 0.095f, 1)).xyz;
+    float cast = modelShadow(point + normal * 0.008f, direction, receiver.xy, distance, models, modelTable, bounds);
+    return cast > 0.f ? half4(half(cast * sunlight(shadows, receiver, distance, light.look.lighting.z))) : 0.h;
+}
+
+// What smooth and wet surfaces reflect, and how much of that shows.
+fragment half4 traceMirror(ScreenPosition input [[stage_in]], constant View &view [[buffer(0)]],
+                           instance_acceleration_structure scene [[buffer(1)]], constant LightFrame &frame [[buffer(2)]],
+                           device const Geometry *bases [[buffer(3)]], Table table [[buffer(4)]],
+                           constant Environment &light [[buffer(5)]],
+                           primitive_acceleration_structure models [[buffer(7), function_constant(useModels)]],
+                           device const ModelMaterial *materials [[buffer(8), function_constant(useModels)]],
+                           ModelTable modelTable [[buffer(9), function_constant(useModels)]],
+                           constant ModelBounds &bounds [[buffer(10), function_constant(useModels)]],
+                           texture2d<half> atlas [[texture(0)]], depth2d<float> depth [[texture(1)]],
+                           texture2d<half> lightmap [[texture(4)]], texture2d<half> geometry [[texture(9)]],
+                           texture2d<half> albedo [[texture(10)]], texture2d<half, access::read> blueNoise [[texture(15)]],
+                           texture2d<half> source [[texture(18)]]) {
+    float2 uv = (floor(input.uv / frame.sampling.xy) + 0.5f) * frame.sampling.xy;
+    half4 pigment = albedo.sample(texel, uv, level(0));
+    uint tag = uint(round(pigment.w * 255.h));
+    float roughness = float(tag & 63u) / 63.f, metal = float((tag >> 6) & 1u);
+    if (roughness >= 0.58f) return 0.h;
+    float sample = depth.sample(texel, uv, level(0));
+    float3 point = positionAt(uv, sample, view);
+    float distance = length(point);
+    if (sample <= 0.f || distance >= 40.f) return 0.h;
+    half4 surface = geometry.sample(texel, uv, level(0));
+    if (!matchesTerrain(surface.w, distance)) return 0.h;
+    float3 normal = blockShadowing ? octDecode(float2(surface.xy)) : normalize(float3(surface.xyz));
+    if (dot(normal, point) > 0.f) normal = -normal;
+    float3 incident = normalize(point);
+    float facing = 1.f - saturate(dot(-incident, normal));
+    float puddle = float(surface.w < 0.h);
+    float fresnel = mix(mix(0.04f, 0.8f, metal), 1.f, powr(facing, 5.f));
+    float amount = (1.f - smoothstep(24.f, 40.f, distance)) * (1.f - smoothstep(0.32f, 0.58f, roughness));
+    amount *= (0.56f + 0.18f * puddle) * (fresnel + puddle * 0.12f) * light.look.material.z;
+    if (amount < 0.5f / 255.f) return 0.h; // the target would round it away
+    float3 direction = reflect(incident, normal);
+    uint index = uint(frame.sampling.z);
+    float2 dither = float2(blueNoise.read((uint2(input.position.xy) + uint2(index * 37u, index * 73u)) & 127u).rg);
+    float3 tangent = normalize(cross(abs(normal.y) > 0.95f ? float3(1,0,0) : float3(0,1,0), normal));
+    float3 perturb = tangent * (dither.x - 0.5f) + cross(normal, tangent) * (dither.y - 0.5f);
+    direction = normalize(direction + perturb * roughness * roughness * 0.9f);
+    if (dot(direction, normal) <= 0.f) return 0.h;
+    float3 origin = view.eyeTime.xyz + point + normal * 0.008f;
+    half4 layers = traceOptics(ray(origin, direction, 0.01f, 48.f), view.eyeTime.xyz, scene, bases, atlas, lightmap, table,
+                               models, materials, modelTable, bounds, false);
+    half3 mirror = layers.rgb;
+    if (layers.a < 1.h) {
+        float3 haze = otherWorld && !light.haze.w ? nonOverworldSky(direction, light, false) : light.haze.rgb * light.haze.rgb;
+        float3 overcast = light.haze.w ? mix(haze, skyLight(direction.y, dot(direction, light.sun.xyz), light), light.sun.w) : haze;
+        half brightness = saturate(2.5h * brightest(source.sample(texel, uv, level(0)).rgb));
+        mirror += half3(sqrt(mix(haze, overcast, saturate(direction.y)))) * (brightness * (1.h - layers.a));
+    }
+    return half4(mirror * mix(half3(1), sqrt(pigment.rgb), half(metal)), half(saturate(amount)));
 }
 
 struct TileLight {
@@ -913,32 +995,25 @@ fragment half4 svgfStep3(ScreenPosition input [[stage_in]],
     return half4(center.r, sum / sumW);
 }
 
-struct LitDepth {
+constant float2 ringAround[4] = {{1.f, 0.4f}, {-0.4f, 1.f}, {-1.f, -0.4f}, {0.4f, -1.f}};
+
+// The opaque scene, on its way to the image that the water is drawn over.
+struct LitScene {
     half4 color [[color(0)]];
     float depth [[depth(any)]];
-    half4 background [[color(1), function_constant(refractive)]];
 };
 
-struct SnapshotDepth {
-    half4 color [[color(0)]];
-    float depth [[depth(any)]];
-    half4 background [[color(1)]];
-};
-
-fragment SnapshotDepth snapshotDepth(ScreenPosition input [[stage_in]], half4 previous [[color(0)]],
-                                      depth2d<float, access::read> source [[texture(3)]]) {
-    return {previous, source.read(uint2(input.position.xy)), previous};
+inline LitScene litScene(half3 color, float depth) {
+    return {half4(color, 1.h), depth};
 }
 
-inline LitDepth litDepth(half4 color, float depth) {
-    LitDepth result = {};
-    result.color = color;
-    result.depth = depth;
-    if (refractive) result.background = color;
-    return result;
+fragment LitScene copyScene(ScreenPosition input [[stage_in]], texture2d<half, access::read> scene [[texture(0)]],
+                            depth2d<float, access::read> source [[texture(3)]]) {
+    uint2 pixel = uint2(input.position.xy);
+    return litScene(scene.read(pixel).rgb, source.read(pixel));
 }
 
-fragment LitDepth applyLight(ScreenPosition input [[stage_in]], half4 previous [[color(0)]],
+fragment LitScene applyLight(ScreenPosition input [[stage_in]], texture2d<half, access::read> scene [[texture(0)]],
                              constant View &view [[buffer(0)]], constant LightFrame &frame [[buffer(2)]],
                              constant Environment &light [[buffer(5)]],
                              constant uint *shadowState [[buffer(13), function_constant(blockShadowing)]],
@@ -946,111 +1021,139 @@ fragment LitDepth applyLight(ScreenPosition input [[stage_in]], half4 previous [
                              texture2d<half> history [[texture(1)]], texture2d<half> local [[texture(2)]],
                              texture2d<half> denoised [[texture(4), function_constant(denoiseRays)]],
                              texture2d<half> mirrors [[texture(5), function_constant(glossy)]],
-                             texture2d<half, access::read> svgfGeo [[texture(6), function_constant(nativeSvgf)]],
+                             texture2d<half> svgfGeo [[texture(6), function_constant(nativeSvgf)]],
                              texture3d<half> field [[texture(7), function_constant(blockLights)]],
                              texture2d<half, access::read> receiver [[texture(8), function_constant(dynamicLight)]],
                              texture2d<half, access::read> geometry [[texture(9), function_constant(compositeGuides)]],
                              texture2d<half, access::read> albedo [[texture(10), function_constant(compositeAlbedo)]],
                              texture2d<half> blockShadow [[texture(11), function_constant(blockShadowing)]],
                              texture2d<half> lightmap [[texture(12), function_constant(needsLightmap)]],
+                             texture2d<half> casts [[texture(13), function_constant(castShadows)]],
                              depth2d<float, access::read> source [[texture(3)]]) {
-    float depth = source.read(uint2(input.position.xy));
+    uint2 fullPix = uint2(input.position.xy);
+    float depth = source.read(fullPix);
+    half4 previous = scene.read(fullPix);
     half surfaceAlpha = previous.a;
-    if (dynamicLight && light.localRange > 0.f && depth > 0.f) previous.a = 1.h;
     float4 position = view.inverse * float4(input.uv * float2(2, -2) + float2(-1, 1), depth, 1);
     float inverseW = position.w;
-    if (depth <= 0.f || inverseW * frame.sampling.w <= 1.f) return litDepth(previous, depth);
-    uint2 fullPix = uint2(input.position.xy);
+    if (depth <= 0.f || inverseW * frame.sampling.w <= 1.f) return litScene(previous.rgb, depth);
+    // Where this point was when the light was last traced, and its reciprocal depth there.
+    float2 uv = input.uv;
+    float tracedW = inverseW;
+    if (frame.offset.w > 0.f) {
+        float4 traced = frame.previous * float4(uv * float2(2, -2) + float2(-1, 1), depth, 1);
+        uv = traced.xy / traced.w * float2(0.5f, -0.5f) + 0.5f;
+        tracedW = inverseW / traced.w;
+    }
     half4 fullSurf = 0;
     bool hasFullSurf = false;
     half placedVisibility = 1.h;
     bool hasBlockShadows = blockShadowing && (light.surface.z & Field::emission) && shadowState[6u + shadowInfo.x] == shadowInfo.y;
-    if (hasBlockShadows && inverseW * 24.f > 1.f) {
-        half4 vis = blockShadow.gather(smoothEdge, input.uv);
-        if (any(vis < 0.998h)) {
-            float eyeD = 1.f / max(inverseW, 1.e-6f);
-            float fullDist = length(position.xyz) * eyeD;
-            fullSurf = geometry.read(fullPix);
-            hasFullSurf = true;
-            if (fullDist < 24.f && matchesTerrain(fullSurf.w, fullDist) && fullSurf.z >= 16.h && fullSurf.z < emissiveLevels) {
-                half visible = mix(1.h, upsampleShadow(blockShadow, input.uv, eyeD), half(1.f - smoothstep(20.f, 24.f, fullDist)));
-                if (visible < 0.998h) {
-                    float2 levels = unpackLightLevels(fullSurf.z);
-                    placedVisibility = visible;
-                    half3 lit = sampleLighting(lightmap, levels.x, levels.y);
-                    half3 dark = sampleLighting(lightmap, 0.f, levels.y);
-                    half3 full = lit * lit, ambient = dark * dark;
-                    half3 ratio = (ambient + visible * max(full - ambient, 0.h)) / max(full, half3(1.e-4h));
-                    previous.rgb *= sqrt(saturate(ratio));
-                }
+    // The alpha of the terrain up to 24 blocks away holds its block light.
+    if (hasBlockShadows && inverseW * 24.f > 1.f && surfaceAlpha > 0.h && surfaceAlpha < emissiveAlpha) {
+        half4 vis = blockShadow.gather(smoothEdge, uv);
+        float fullDist = length(position.xyz) / max(inverseW, 1.e-6f);
+        if (any(vis < 0.998h) && fullDist < 24.f) {
+            float2 position = uv * float2(blockShadow.get_width(), blockShadow.get_height());
+            half4 depths = blockShadow.gather(smoothEdge, uv, int2(0), component::y);
+            half visible = mix(1.h, upsampleShadow(vis, depths, position, 1.f / max(tracedW, 1.e-6f)), half(1.f - smoothstep(20.f, 24.f, fullDist)));
+            if (visible < 0.998h) {
+                float skylight = otherWorld ? 0.f : dynamicLight ? float(receiver.read(fullPix).r) : unpackLightLevels(geometry.read(fullPix).z).y;
+                placedVisibility = visible;
+                half3 lit = sampleLighting(lightmap, float(surfaceAlpha / blockAlphaScale), skylight);
+                half3 dark = sampleLighting(lightmap, 0.f, skylight);
+                half3 full = lit * lit, ambient = dark * dark;
+                half3 ratio = (ambient + visible * max(full - ambient, 0.h)) / max(full, half3(1.e-4h));
+                previous.rgb *= sqrt(saturate(ratio));
             }
         }
     }
-    half4 bounce = history.sample(smoothEdge, input.uv, level(0));
-    float tolerance = 0.04f + 0.035f * inverseW;
+    half4 bounce = history.sample(smoothEdge, uv, level(0));
+    float tolerance = 0.04f + 0.035f * tracedW;
     bool edge = (nativeSvgf && bounce.r < 0.h)
-             || abs(1.f - inverseW * float(bounce.r)) > (nativeSvgf ? 0.032f + 0.03f * inverseW : tolerance);
+             || abs(1.f - tracedW * float(bounce.r)) > (nativeSvgf ? 0.032f + 0.03f * tracedW : tolerance);
     bool fallback = edge;
     half4 edgeLight = 0.h;
     half edgeWeight = 0.h;
+    bool direct = frame.progress.z & directLight;
     if (nativeSvgf && edge && inverseW * 24.5f > 1.f) {
-        float2 sz = float2(history.get_width(), history.get_height());
-        float2 fpos = input.uv * sz - 0.5f;
-        int2 base = int2(floor(fpos));
-        half2 frac = half2(saturate(fpos - float2(base)));
-        int2 maxC = int2(sz) - 1;
-        float eyeD = 1.f / max(inverseW, 1.e-6f);
-        float fullDist = length(position.xyz) * eyeD;
+        // Weigh the four samples around the pixel by how well they match its depth and normal.
+        float2 size = float2(history.get_width(), history.get_height()), corner = floor(uv * size - 0.5f) + 0.5f;
+        half2 far = half2(uv * size - corner);
+        float2 middle = (corner + 0.5f) / size;
+        float eyeDepth = 1.f / max(tracedW, 1.e-6f), distance = length(position.xyz) / max(inverseW, 1.e-6f);
+        half4 depths = abs(history.gather(smoothEdge, middle));
+        half4 gap = half4((float4(depths) - eyeDepth) / (0.025f * eyeDepth + 0.02f));
+        half4 weights = half4(1.h - far.x, far.x, far.x, 1.h - far.x) * half4(far.y, far.y, 1.h - far.y, 1.h - far.y);
+        weights /= 1.h + min(gap * gap, 1.e4h);
         if (!hasFullSurf) {
             fullSurf = geometry.read(fullPix);
             hasFullSurf = true;
         }
-        bool hasFullNorm = matchesTerrain(fullSurf.w, fullDist);
-        half3 fullNorm = hasFullNorm ? (blockShadowing ? octDecode(fullSurf.xy) : normalize(fullSurf.xyz)) : half3(0.h);
-        half3 bSum = 0.h;
-        half wSum = 0.h;
-        float invZDenom = 1.f / (0.025f * eyeD + 0.02f);
-        for (int dy = 0; dy <= 1; ++dy) {
-            for (int dx = 0; dx <= 1; ++dx) {
-                int2 tap = clamp(base + int2(dx, dy), int2(0), maxC);
-                half4 sg = svgfGeo.read(uint2(tap));
-                if (sg.a < 0.5h) continue;
-                half nDot = hasFullNorm ? saturate((dot(fullNorm, octDecode(sg.rg * 2.h - 1.h)) - 0.80h) * 5.h) : 1.h;
-                if (nDot <= 0.h) continue;
-                half4 h = history.read(uint2(tap));
-                half rz = half(abs(abs(float(h.r)) - eyeD) * invZDenom);
-                half wZ = 1.h / (1.h + rz * rz);
-                half wBi = (dx ? frac.x : 1.h - frac.x) * (dy ? frac.y : 1.h - frac.y);
-                half w = wBi * wZ * (nDot * nDot);
-                if (w > 1.e-4h) {
-                    bSum += h.gba * w;
-                    wSum += w;
-                    // Keep direct light on the same surface as the reconstructed
-                    // bounce. A nearest tap can be across a silhouette.
-                    if (rz < 2.h) {
-                        edgeLight += local.read(uint2(tap)) * w;
-                        edgeWeight += w;
-                    }
-                }
-            }
+        if (matchesTerrain(fullSurf.w, distance)) {
+            half3 normal = blockShadowing ? octDecode(fullSurf.xy) : normalize(fullSurf.xyz);
+            // octDecode for four at once.
+            half4 x = svgfGeo.gather(smoothEdge, middle) * 2.h - 1.h, y = svgfGeo.gather(smoothEdge, middle, int2(0), component::y) * 2.h - 1.h;
+            half4 z = 1.h - abs(x) - abs(y), fold = max(-z, 0.h);
+            x -= copysign(fold, x);
+            y -= copysign(fold, y);
+            half4 facing = saturate(((x * normal.x + y * normal.y + z * normal.z) * rsqrt(x * x + y * y + z * z) - 0.8h) * 5.h);
+            weights *= facing * facing;
         }
-        if (wSum > 1.e-3h) {
-            bounce = half4(half(eyeD), bSum / wSum);
+        weights = select(weights, half4(0.h), weights <= 1.e-4h || depths <= 0.h);
+        // Each row takes one bilinear lookup at the point that gives its two samples their weights.
+        auto gathered = [&](texture2d<half> image, half4 share, half total) {
+            half2 rows = half2(share.w + share.z, share.x + share.y);
+            float2 across = (corner.x + float2(half2(share.z, share.y) / max(rows, 1.e-4h))) / size.x;
+            float2 down = (corner.y + float2(0.f, 1.f)) / size.y;
+            return (image.sample(smoothEdge, float2(across.x, down.x), level(0)) * rows.x +
+                    image.sample(smoothEdge, float2(across.y, down.y), level(0)) * rows.y) / total;
+        };
+        half total = dot(weights, half4(1.h));
+        if (total > 1.e-3h) {
+            bounce = half4(half(eyeDepth), gathered(history, weights, total).gba);
             fallback = false;
         }
+        // Keep direct light on the same surface as the bounce. A nearest sample can be across a silhouette.
+        weights = select(weights, half4(0.h), abs(gap) >= 2.h);
+        edgeWeight = dot(weights, half4(1.h));
+        if (direct && edgeWeight > 1.e-3h) edgeLight = gathered(local, weights, edgeWeight);
     }
     if (fallback) {
-        bounce = history.sample(texel, input.uv, level(0));
-        if (abs(1.f - inverseW * abs(float(bounce.r))) > tolerance) return litDepth(previous, depth);
+        bounce = history.sample(texel, uv, level(0));
+        float gap = abs(1.f - tracedW * abs(float(bounce.r)));
+        if (gap > tolerance) {
+            if (frame.offset.w <= 0.f) return litScene(previous.rgb, depth);
+            // Newly exposed since the last trace. Borrow from the closest depth around it.
+            gap = 0.12f;
+            float2 center = uv, step = 1.f / float2(history.get_width(), history.get_height());
+            for (uint index = 0; index < 12; ++index) {
+                float2 place = center + ringAround[index & 3u] * step * float(2u << (index >> 2u));
+                half4 candidate = history.sample(texel, place, level(0));
+                float other = abs(1.f - tracedW * abs(float(candidate.r)));
+                if (other >= gap) continue;
+                gap = other;
+                bounce = candidate;
+                uv = place;
+            }
+            if (gap >= 0.12f) return litScene(previous.rgb, depth);
+        }
     }
-    half4 lights = edgeWeight > 1.e-3h ? edgeLight / edgeWeight :
-                   edge ? local.sample(texel, input.uv, level(0)) : local.sample(smoothEdge, input.uv, level(0));
-    if (denoiseRays) bounce.gba = saturate(edge ? denoised.sample(texel, input.uv, level(0)).rgb
-                                              : denoised.sample(smoothEdge, input.uv, level(0)).rgb);
+    half4 lights = !direct ? 0.h : edgeWeight > 1.e-3h ? edgeLight :
+                   edge ? local.sample(texel, uv, level(0)) : local.sample(smoothEdge, uv, level(0));
+    if (castShadows && (frame.progress.z & freshCasts)) {
+        half cast = edge ? casts.sample(texel, input.uv, level(0)).r : casts.sample(smoothEdge, input.uv, level(0)).r;
+        lights.r += cast * (1.h - lights.r);
+    }
+    if (denoiseRays) bounce.gba = saturate(edge ? denoised.sample(texel, uv, level(0)).rgb
+                                              : denoised.sample(smoothEdge, uv, level(0)).rgb);
     bool lit = dynamicLight && any(lights.gba > 0.h);
     half4 mirror = 0;
-    if (glossy) mirror = edge ? mirrors.sample(texel, input.uv, level(0)) : mirrors.sample(smoothEdge, input.uv, level(0));
-    if (!lit && !(indirectLight && any(bounce.gba > 0.h)) && lights.r == 0.h && mirror.a == 0.h) return litDepth(previous, depth);
+    if (glossy) {
+        float2 place = frame.progress.z & freshMirrors ? input.uv : uv;
+        mirror = edge ? mirrors.sample(texel, place, level(0)) : mirrors.sample(smoothEdge, place, level(0));
+    }
+    if (!lit && !(indirectLight && any(bounce.gba > 0.h)) && lights.r == 0.h && mirror.a == 0.h) return litScene(previous.rgb, depth);
     half3 color = previous.rgb * previous.rgb;
     half peak = brightest(previous.rgb);
     half sky = 1.h;
@@ -1122,16 +1225,12 @@ fragment LitDepth applyLight(ScreenPosition input [[stage_in]], half4 previous [
         half3 pigment = previous.rgb / max(0.5h, 1.4h * peak);
         half3 response = 1.4h * pigment * pigment;
         if (multiBounce && any(bounce.gba > 0.h)) {
-            uint2 pixel = uint2(input.position.xy);
-            float distance = length(position.xyz) / inverseW;
-            half4 gSample = hasFullSurf ? fullSurf : geometry.read(pixel);
-            if (matchesTerrain(gSample.w, distance))
-                response = albedo.read(pixel).rgb;
+            if (surfaceAlpha <= emissiveAlpha) response = albedo.read(fullPix).rgb;
         }
         color += bounce.gba * response * saturate(1.h - color);
     }
     if (glossy) color = mix(color, mirror.rgb * mirror.rgb, mirror.a);
-    return litDepth(half4(sqrt(saturate(color)), previous.a), depth);
+    return litScene(sqrt(saturate(color)), depth);
 }
 
 struct CloudMaps {
@@ -1319,7 +1418,35 @@ inline float2 priorCloud(float3 point, constant Resolve &uniforms) {
     return clip.xy / clip.w * float2(0.5f, -0.5f) + 0.5f;
 }
 
+// Color and coverage of the thin clouds above the layer.
+inline half4 cirrus(float3 direction, constant Resolve &uniforms, texture2d<half> noise, texture2d<half> transmission) {
+    float delta = uniforms.cloud.x + 104.f;
+    float reach = delta / copysign(max(0.001f, abs(direction.y)), direction.y);
+    if (reach <= 0.f || reach >= uniforms.cloud.y) return 0.h;
+    float2 world = uniforms.wind + direction.xz * reach - uniforms.eyeTime.w * float2(1.08f, 0.36f);
+    float2 uv = world / float2(1380.f, 780.f);
+    uv += (float2(noise.sample(repeatLinear, uv * 0.75f, level(0)).yz) - 0.5f) * 0.24f;
+    float mass = noise.sample(repeatLinear, uv, level(0)).r;
+    float wisps = noise.sample(repeatLinear, uv * float2(1.4f, 3.6f), level(0)).r;
+    float base = mass * 0.54f + wisps * 0.30f;
+    if (base <= 0.33f) return 0.h;
+    float fine = noise.sample(repeatLinear, uv * float2(2.8f, 6.4f) + float2(0.17f, -0.11f), level(0)).r;
+    float alpha = smoothstep(0.49f, 0.78f, base + fine * 0.16f) * 0.27f * uniforms.cloud.z;
+    alpha *= 1.f - smoothstep(uniforms.cloud.y * 0.6f, uniforms.cloud.y, reach);
+    if (alpha <= 0.001f) return 0.h;
+    float facing = saturate(dot(direction, uniforms.solar.xyz));
+    float3 color = mix(uniforms.white.rgb, float3(1.f, 0.51f, 0.29f), uniforms.white.w * 0.85f);
+    if (atmospheric && uniforms.solar.y > -0.16f) {
+        float3 tr = cloudTransmittance(uniforms.solar.y, 0.85f, transmission);
+        color = mix(color, uniforms.white.rgb * tr, 0.72f * saturate(uniforms.white.w + 0.2f));
+    }
+    color *= 1.f + 0.36f * powr(facing, 6.f) * (1.f - 0.5f * uniforms.weather.z);
+    return half4(half3(color), half(saturate(alpha)));
+}
+
+// The image has a camera of its own, and the uniforms hold its inverse and the way from it to the screen.
 fragment half4 volumetricClouds(ScreenPosition input [[stage_in]], constant Resolve &uniforms [[buffer(0)]],
+                                constant View &screen [[buffer(1)]],
                                 depth2d<float> depth [[texture(1)]],
                                 texture2d<half> noise [[texture(2)]], texture3d<half> volume [[texture(5)]],
                                 texture2d<half> cloudPrev [[texture(6)]],
@@ -1329,7 +1456,10 @@ fragment half4 volumetricClouds(ScreenPosition input [[stage_in]], constant Reso
     float4 farPoint = uniforms.inverse * float4(input.uv * float2(2, -2) + float2(-1, 1), 0, 1);
     float3 direction = normalize(farPoint.xyz * uniforms.inverse[2].w - uniforms.inverse[2].xyz * farPoint.w);
     float2 span = cloudSpan(direction.y, uniforms.cloud);
-    if (span.y <= 0.f) return half4(0.h, 0.h, 0.h, 1.h);
+    if (span.y <= 0.f) {
+        half4 upper = stormClouds ? cirrus(direction, uniforms, noise, transmission) : 0.h;
+        return half4(upper.rgb * upper.a, 1.h - upper.a);
+    }
     // March one of eight interleaved 8x8 tile groups. Areas outside
     // the reprojected image still get a full march on their first frame.
     bool reuse = uniforms.tone.w > 0.5f;
@@ -1340,17 +1470,20 @@ fragment half4 volumetricClouds(ScreenPosition input [[stage_in]], constant Reso
     bool carried = reuse && turn != (frame & 7u);
     if (reuse && !carried && (((frame >> 3u) + (tile.x >> 1u)) & 1u) != 0u) {
         // The resolve skips clouds behind terrain. Refresh those once in sixteen frames, ready for when they reappear.
-        float2 pixel = uniforms.size.xy;
-        float4 corners = min(depth.gather(texel, input.uv - pixel), depth.gather(texel, input.uv + pixel));
-        corners = min(corners, min(depth.gather(texel, input.uv + pixel * float2(1.f, -1.f)),
-                                   depth.gather(texel, input.uv + pixel * float2(-1.f, 1.f))));
+        float3 seen = uniforms.cloudMap * float3(input.uv, 1.f);
+        float2 pixel = uniforms.size.xy, place = seen.xy / seen.z;
+        float4 corners = min(depth.gather(texel, place - pixel), depth.gather(texel, place + pixel));
+        corners = min(corners, min(depth.gather(texel, place + pixel * float2(1.f, -1.f)),
+                                   depth.gather(texel, place + pixel * float2(-1.f, 1.f))));
         float farthest = min(min(corners.x, corners.y), min(corners.z, corners.w));
-        float4 terrain = uniforms.inverse * float4(input.uv * float2(2, -2) + float2(-1, 1), farthest, 1);
-        carried = length(terrain.xyz) < 0.95f * span.x * terrain.w;
+        float4 terrain = screen.inverse * float4(place * float2(2, -2) + float2(-1, 1), farthest, 1);
+        carried = all(place == saturate(place)) && length(terrain.xyz) < 0.95f * span.x * terrain.w;
     }
     if (carried) {
         float2 prior = priorCloud(direction * (span.x + 0.5f * span.y), uniforms);
         if (prior.x >= 0.f) return cloudPrev.sample(smoothEdge, prior, level(0));
+        // A newly exposed edge has to do with one march for a while.
+        steps *= 2u;
     }
     // Advance the noise once per round so that all groups converge alike.
     uint2 bnCoord = (uint2(input.position.xy) + (frame >> 3u) * uint2(37u, 73u)) & 127u;
@@ -1443,6 +1576,10 @@ fragment half4 volumetricClouds(ScreenPosition input [[stage_in]], constant Reso
         }
     }
     half4 result = half4(half3(min(accum, float3(3.2f))), half(transmittance));
+    if (stormClouds && transmittance > 0.f) {
+        half4 upper = cirrus(direction, uniforms, noise, transmission);
+        result = half4(result.rgb + result.a * upper.a * upper.rgb, result.a * (1.h - upper.a));
+    }
     if (reuse) {
         float repDist = weightSum > 0.005f ? (weightedDist / weightSum) : (span.x + 0.5f * span.y);
         float2 prevUV = priorCloud(direction * repDist, uniforms);
@@ -1457,6 +1594,7 @@ fragment half4 volumetricClouds(ScreenPosition input [[stage_in]], constant Reso
     return result;
 }
 
+// For a surface inside or behind the layer. The sky lies behind all of it.
 inline half3 throughClouds(half3 scene, float2 uv, float3 direction, float distance,
                            constant Resolve &uniforms, texture2d<half> layers) {
     float2 span = cloudSpan(direction.y, uniforms.cloud);
@@ -1473,82 +1611,55 @@ inline half3 throughClouds(half3 scene, float2 uv, float3 direction, float dista
     return scene * cloud.a + cloud.rgb;
 }
 
-inline half3 upperClouds(half3 scene, float3 direction, float distance, constant Resolve &uniforms, texture2d<half> noise,
-                         texture2d<half> transmission) {
-    float delta = uniforms.cloud.x + 104.f;
-    float reach = delta / copysign(max(0.001f, abs(direction.y)), direction.y);
-    if (reach > 0.f && reach < distance) {
-        float2 world = uniforms.wind + direction.xz * reach - uniforms.eyeTime.w * float2(1.08f, 0.36f);
-        float2 uv = world / float2(1380.f, 780.f);
-        uv += (float2(noise.sample(repeatLinear, uv * 0.75f, level(0)).yz) - 0.5f) * 0.24f;
-        float mass = noise.sample(repeatLinear, uv, level(0)).r;
-        float wisps = noise.sample(repeatLinear, uv * float2(1.4f, 3.6f), level(0)).r;
-        float base = mass * 0.54f + wisps * 0.30f;
-        if (base > 0.33f) {
-            float fine = noise.sample(repeatLinear, uv * float2(2.8f, 6.4f) + float2(0.17f, -0.11f), level(0)).r;
-            float alpha = smoothstep(0.49f, 0.78f, base + fine * 0.16f) * 0.27f * uniforms.cloud.z;
-            alpha *= 1.f - smoothstep(uniforms.cloud.y * 0.6f, uniforms.cloud.y, reach);
-            if (alpha > 0.001f) {
-                float facing = saturate(dot(direction, uniforms.solar.xyz));
-                float3 color = mix(uniforms.white.rgb, float3(1.f, 0.51f, 0.29f), uniforms.white.w * 0.85f);
-                if (atmospheric && uniforms.solar.y > -0.16f) {
-                    float3 tr = cloudTransmittance(uniforms.solar.y, 0.85f, transmission);
-                    color = mix(color, uniforms.white.rgb * tr, 0.72f * saturate(uniforms.white.w + 0.2f));
-                }
-                color *= 1.f + 0.36f * powr(facing, 6.f) * (1.f - 0.5f * uniforms.weather.z);
-                scene = mix(scene, half3(color), half(saturate(alpha)));
-            }
-        }
-    }
-    if (uniforms.weather.x > 0.1f && direction.y < 0.36f && distance > 56.f) {
-        float curtainReach = min(distance, 300.f);
-        float2 stormPos = uniforms.wind + direction.xz * curtainReach;
-        float core = noise.sample(repeatLinear, stormPos / cloudPeriod, level(0)).r;
-        float azimuth = atan2(direction.x, direction.z) / (2.f * M_PI_F);
-        float streak = noise.sample(repeatLinear, float2(azimuth * 22.f, direction.y * 1.8f + uniforms.eyeTime.w * 0.045f), level(0)).r;
-        float rain = smoothstep(0.44f, 0.72f, core + 0.12f * uniforms.weather.z) * (0.72f + 0.28f * streak);
-        rain *= smoothstep(56.f, 260.f, distance) * uniforms.weather.x * (1.f - smoothstep(0.12f, 0.36f, direction.y));
-        float3 curtainCol = uniforms.white.rgb * mix(float3(0.34f, 0.38f, 0.47f), float3(0.22f, 0.26f, 0.34f), uniforms.weather.z);
-        scene = mix(scene, half3(curtainCol), half(saturate(rain * 0.68f)));
-    }
-    return scene;
+inline half3 rainCurtain(half3 scene, float3 direction, float distance, constant Resolve &uniforms, texture2d<half> noise) {
+    if (direction.y >= 0.36f || distance <= 56.f) return scene;
+    float curtainReach = min(distance, 300.f);
+    float2 stormPos = uniforms.wind + direction.xz * curtainReach;
+    float core = noise.sample(repeatLinear, stormPos / cloudPeriod, level(0)).r;
+    float azimuth = atan2(direction.x, direction.z) / (2.f * M_PI_F);
+    float streak = noise.sample(repeatLinear, float2(azimuth * 22.f, direction.y * 1.8f + uniforms.eyeTime.w * 0.045f), level(0)).r;
+    float rain = smoothstep(0.44f, 0.72f, core + 0.12f * uniforms.weather.z) * (0.72f + 0.28f * streak);
+    rain *= smoothstep(56.f, 260.f, distance) * uniforms.weather.x * (1.f - smoothstep(0.12f, 0.36f, direction.y));
+    float3 curtainCol = uniforms.white.rgb * mix(float3(0.34f, 0.38f, 0.47f), float3(0.22f, 0.26f, 0.34f), uniforms.weather.z);
+    return mix(scene, half3(curtainCol), half(saturate(rain * 0.68f)));
 }
 
-inline half3 bloomSampleThreshold(texture2d<half> scene, depth2d<float> depth, float2 uv, constant Resolve &uniforms) {
-    half3 s = scene.sample(smoothEdge, uv, level(0)).rgb;
-    half3 lin = s * s;
-    bool isSky = depth.sample(texel, uv) <= 0.f;
-    if (isSky && uniforms.size.w == 0.f) {
-        half3 peak = max(lin - half(skyKnee), 0.h);
-        lin = min(lin, half(skyKnee)) + peak / max(1.h - half(skyCurve) * peak, 0.06h);
-    }
-    half peak = max(lin.r, max(lin.g, lin.b));
+// Nothing darker than this glows.
+constant half glareStart = 0.56h;
+
+// The part of a color that glows.
+inline half3 glare(half3 color, bool isSky) {
+    half peak = brightest(color);
     if (isSky) {
-        constexpr half threshold = 0.84h;
-        constexpr half knee = 0.28h;
+        constexpr half knee = 0.28h, threshold = glareStart + knee;
         half soft = clamp(peak - threshold + knee, 0.h, 2.h * knee);
         soft = (soft * soft) / (4.h * knee);
-        half contrib = max(soft, peak - threshold) / max(peak, 1.e-4h);
-        return min(lin * contrib, half3(3.8h));
+        return min(color * (max(soft, peak - threshold) / max(peak, 1.e-4h)), half3(3.8h));
     }
-    half gate = smoothstep(0.56h, 0.96h, peak);
-    return min(lin * (gate * 1.45h), half3(3.8h));
+    return min(color * (smoothstep(glareStart, 0.96h, peak) * 1.45h), half3(3.8h));
 }
 
+inline half3 brightSky(half3 color) {
+    half3 peak = max(color - half(skyKnee), 0.h);
+    return min(color, half(skyKnee)) + peak / max(1.h - half(skyCurve) * peak, 0.06h);
+}
+
+// Blocks of 4x4 pixels. The glow of a pixel on itself is left to the resolve.
 fragment half4 bloomPrefilter(ScreenPosition input [[stage_in]], constant Resolve &uniforms [[buffer(0)]],
                               texture2d<half> scene [[texture(0)]], depth2d<float> depth [[texture(1)]]) {
-    float2 p = uniforms.size.xy;
-    half3 t0 = bloomSampleThreshold(scene, depth, input.uv, uniforms);
-    half3 t1 = bloomSampleThreshold(scene, depth, input.uv + float2(-p.x, -p.y), uniforms);
-    half3 t2 = bloomSampleThreshold(scene, depth, input.uv + float2( p.x, -p.y), uniforms);
-    half3 t3 = bloomSampleThreshold(scene, depth, input.uv + float2(-p.x,  p.y), uniforms);
-    half3 t4 = bloomSampleThreshold(scene, depth, input.uv + float2( p.x,  p.y), uniforms);
-    half w0 = 2.h / (1.h + svgfLuma(t0));
-    half w1 = 1.h / (1.h + svgfLuma(t1));
-    half w2 = 1.h / (1.h + svgfLuma(t2));
-    half w3 = 1.h / (1.h + svgfLuma(t3));
-    half w4 = 1.h / (1.h + svgfLuma(t4));
-    half3 color = (t0 * w0 + t1 * w1 + t2 * w2 + t3 * w3 + t4 * w4) / max(w0 + w1 + w2 + w3 + w4, 1.e-4h);
+    half3 color = 0.h;
+    half total = 0.h;
+    for (uint index = 0; index < 4; ++index) {
+        float2 uv = input.uv + (float2(index & 1u, index >> 1u) * 2.f - 1.f) * uniforms.size.xy;
+        half3 light = scene.sample(smoothEdge, uv, level(0)).rgb;
+        light *= light;
+        bool isSky = depth.sample(texel, uv) <= 0.f;
+        light = glare(isSky && uniforms.size.w == 0.f ? brightSky(light) : light, isSky);
+        half weight = 1.h / (1.h + svgfLuma(light));
+        color += light * weight;
+        total += weight;
+    }
+    color /= total;
     half exposure = 0;
     if (!volumetric && uniforms.sun.w > 0.f) {
         uint samples = quality == 0 ? 4 : quality == 1 ? 8 : quality == 2 ? 12 : 16;
@@ -1572,57 +1683,95 @@ fragment half4 bloomDown(ScreenPosition input [[stage_in]], constant float4 &ste
     return sum * 0.125h;
 }
 
-fragment half4 bloomUp(ScreenPosition input [[stage_in]], constant float4 &step [[buffer(0)]],
-                       texture2d<half> source [[texture(0)]]) {
-    float2 d = step.xy;
-    half4 sum = source.sample(smoothEdge, input.uv, level(0)) * 4.h;
-    sum += (source.sample(smoothEdge, input.uv + float2(-d.x, 0.f), level(0))
-          + source.sample(smoothEdge, input.uv + float2( d.x, 0.f), level(0))
-          + source.sample(smoothEdge, input.uv + float2(0.f, -d.y), level(0))
-          + source.sample(smoothEdge, input.uv + float2(0.f,  d.y), level(0))) * 2.h;
-    sum += source.sample(smoothEdge, input.uv + float2(-d.x, -d.y), level(0))
-         + source.sample(smoothEdge, input.uv + float2( d.x, -d.y), level(0))
-         + source.sample(smoothEdge, input.uv + float2(-d.x,  d.y), level(0))
-         + source.sample(smoothEdge, input.uv + float2( d.x,  d.y), level(0));
-    sum *= 0.0625h;
-    return half4(sum.rgb * half(step.z), sum.a * half(step.w));
+inline half4 bloomTent(texture2d<half> source, float2 uv, float2 d) {
+    half4 sum = source.sample(smoothEdge, uv, level(0)) * 4.h;
+    sum += (source.sample(smoothEdge, uv + float2(-d.x, 0.f), level(0))
+          + source.sample(smoothEdge, uv + float2( d.x, 0.f), level(0))
+          + source.sample(smoothEdge, uv + float2(0.f, -d.y), level(0))
+          + source.sample(smoothEdge, uv + float2(0.f,  d.y), level(0))) * 2.h;
+    sum += source.sample(smoothEdge, uv + float2(-d.x, -d.y), level(0))
+         + source.sample(smoothEdge, uv + float2( d.x, -d.y), level(0))
+         + source.sample(smoothEdge, uv + float2(-d.x,  d.y), level(0))
+         + source.sample(smoothEdge, uv + float2( d.x,  d.y), level(0));
+    return sum * 0.0625h;
 }
 
-inline half3 ambient(float2 uv, float4 origin, float3 position, float3 normal, float distance,
-                     depth2d<float> depth, texture2d<half> scene, constant Resolve &uniforms) {
+constant half bloomShare = 0.66h;
+
+fragment half4 bloomUp(ScreenPosition input [[stage_in]], constant float4 &step [[buffer(0)]],
+                       texture2d<half> source [[texture(0)]]) {
+    return half4(bloomShare * bloomTent(source, input.uv, step.xy).rgb, 0.h);
+}
+
+// The finest level with the wider ones around it. Alpha holds the light shafts.
+fragment half4 bloomMerge(ScreenPosition input [[stage_in]], constant float4 &step [[buffer(0)]],
+                          texture2d<half> source [[texture(0)]], texture2d<half> wide [[texture(1)]]) {
+    half4 near = bloomTent(source, input.uv, step.xy);
+    return half4(bloomShare * (near.rgb + bloomShare * bloomTent(wide, input.uv, step.zw).rgb),
+                 near.a + source.sample(texel, input.uv, level(0)).a);
+}
+
+// Contact shading for blocks of 2x2 pixels, with the reciprocal depth of their first pixel. It lasts for a few
+// frames, and the resolve finds the place of a surface on it.
+fragment half4 occlusion(ScreenPosition input [[stage_in]], constant Resolve &uniforms [[buffer(0)]],
+                         texture2d<half> scene [[texture(0)]], depth2d<float> depth [[texture(1)]]) {
     constexpr float2 offsets[10] = {float2(0.24f, 0.09f), float2(-0.29f, 0.34f),
                                     float2(-0.56f, -0.35f), float2(0.68f, -0.59f),
                                     float2(0.32f, 0.57f), float2(-0.04f, -0.27f),
                                     float2(-0.74f, 0.17f), float2(0.71f, 0.2f),
                                     float2(-0.07f, 0.85f), float2(-0.13f, -0.91f)};
-    uint samples = quality == 0 ? 2 : quality == 1 ? 4 : quality == 2 ? 6 : 10;
+    constexpr uint counts[4] = {4, 4, 6, 10};
+    float2 pixel = uniforms.size.xy, corner = 2.f * floor(input.position.xy) * pixel, uv = corner + 0.5f * pixel;
+    float4 block = depth.gather(texel, corner + pixel);
+    if (block.w <= 0.f) return half4(1.h, 1.h, 1.h, 0.h);
+    float4 right = 2.f * pixel.x * uniforms.inverse[0], down = -2.f * pixel.y * uniforms.inverse[1];
+    float4 origin = (2.f * uv.x - 1.f) * uniforms.inverse[0] + (1.f - 2.f * uv.y) * uniforms.inverse[1] + uniforms.inverse[3];
+    float4 first = origin + block.w * uniforms.inverse[2];
+    float4 beside = origin + right + block.z * uniforms.inverse[2], below = origin + down + block.x * uniforms.inverse[2];
+    float3 position = first.xyz / first.w;
+    float3 stepX = beside.xyz / beside.w - position, stepY = below.xyz / below.w - position;
+    float3 axis = cross(stepX, stepY);
+    float footprint = max(dot(stepX, stepX), dot(stepY, stepY)), distance = length(position);
+    half4 clear = half4(1.h, 1.h, 1.h, half(first.w));
+    if (distance >= 96.f || footprint >= 0.0004f * distance * distance || dot(axis, axis) <= 1.e-16f) return clear;
+    float3 normal = normalize(axis);
+    if (dot(normal, position) > 0.f) normal = -normal;
     float radius = clamp(0.39f / max(1.f, distance), 0.003f, 0.042f);
-    float obscured = 0;
+    float obscured = 0, taken = 0;
     half3 bounce = 0;
-    for (uint index = 0; index < samples; ++index) {
+    for (uint index = 0; index < counts[quality]; ++index) {
         // A clear neighborhood in all four directions rarely has a
         // meaningful contribution at the remaining six offsets.
         if (quality == 3 && index == 4 && simd_max(obscured) < 0.01f) break;
-        float2 point = saturate(uv + offsets[quality == 0 ? index * 2 : index] * radius);
+        float2 point = saturate(uv + offsets[index] * radius);
         float2 shift = (point - uv) * float2(2.f, -2.f);
         float4 sample = origin + shift.x * uniforms.inverse[0] + shift.y * uniforms.inverse[1]
-                      + depth.sample(texel, point) * uniforms.inverse[2];
+                      + depth.sample(texel, point, level(0)) * uniforms.inverse[2];
         float3 delta = sample.xyz / max(1.e-6f, sample.w) - position;
         float squared = max(1.e-6f, dot(delta, delta));
         float weight = max(0.f, dot(normal, delta) * rsqrt(squared) - 0.08f) / (1.f + 2.f * squared);
         obscured += weight;
+        taken += 1.f;
         if (quality >= 2) {
-            half3 incoming = scene.sample(texel, point).rgb;
+            half3 incoming = scene.sample(texel, point, level(0)).rgb;
             bounce += incoming * incoming * half(weight);
         }
     }
-    half attenuation = half((1.f - smoothstep(64.f, 96.f, distance)) / float(samples));
-    return max(0.16h, 1.h - half(obscured * uniforms.effects.w) * attenuation) + bounce * (0.54h * attenuation);
+    half attenuation = half((1.f - smoothstep(64.f, 96.f, distance)) / taken);
+    return half4(max(0.16h, 1.h - half(obscured * uniforms.effects.w) * attenuation) + bounce * (0.54h * attenuation), clear.a);
 }
 
-inline float3 srgbEncode(float3 x) {
-    x = saturate(x);
-    return select(1.055f * powr(max(x, 1.e-7f), 1.f / 2.4f) - 0.055f, x * 12.92f, x <= 0.0031308f);
+// The nearness is the reciprocal depth. On a plane it is linear across the screen, so filtering keeps it exact.
+inline half3 contactShade(texture2d<half> shade, float2 uv, float nearness) {
+    half4 near = shade.sample(smoothEdge, uv, level(0));
+    if (abs(float(near.a) - nearness) < 0.03f * nearness) return near.rgb;
+    float2 size = float2(shade.get_width(), shade.get_height()), base = floor(uv * size - 0.5f);
+    half4 gaps = abs(shade.gather(smoothEdge, (base + 1.f) / size, int2(0), component::w) / half(nearness) - 1.h);
+    half closest = min(min(gaps.x, gaps.y), min(gaps.z, gaps.w));
+    if (closest > 0.3h) return 1.h;
+    float2 place = closest == gaps.w ? float2(0.f) : closest == gaps.z ? float2(1.f, 0.f)
+                 : closest == gaps.y ? float2(1.f) : float2(0.f, 1.f);
+    return shade.sample(texel, (base + place + 0.5f) / size, level(0)).rgb;
 }
 
 inline half3 agxToneMap(float3 hdr, float exposure, float tone, float contrast, float saturation) {
@@ -1634,24 +1783,43 @@ inline half3 agxToneMap(float3 hdr, float exposure, float tone, float contrast, 
         float3( 1.197042f, -0.052904f, -0.052979f),
         float3(-0.098017f,  1.151861f, -0.098040f),
         float3(-0.099025f, -0.098956f,  1.151019f));
-    float3 v = max(hdr * exposure, 0.f);
     float t = clamp(tone, 0.f, 1.6f);
     float insetMix = saturate(t / 1.4f);
-    float3 x = mix(v, agxInset * v, insetMix);
+    float3x3 rest = float3x3(1.f) * (1.f - insetMix);
+    float3 x = (rest + agxInset * insetMix) * max(hdr * exposure, 0.f);
     x *= 1.f - 0.115f * min(t, 1.35f) * (x / (x + 0.055f));
     float shoulder = clamp(0.84f - 0.28f * min(t, 1.5f), 0.42f, 0.84f);
     float3 d = max(x - shoulder, 0.f);
     float3 y = select(shoulder + (1.f - shoulder) * (d / (d + (1.f - shoulder) * 0.74f)), x, x <= shoulder);
-    float3 outLin = saturate(mix(y, agxOutset * y, insetMix));
-    float3 colSrgb = srgbEncode(outLin);
-    float3 colDark = powr(max(outLin, 1.e-7f), 1.f / 2.08f);
-    float3 color = mix(colDark, colSrgb, smoothstep(0.002f, 0.026f, outLin));
-    float luma = dot(color, float3(0.2126f, 0.7152f, 0.0722f));
-    float darkGuard = smoothstep(0.02f, 0.16f, luma);
-    float cAmt = 0.34f * min(t, 1.5f) * darkGuard + 1.05f * (contrast - 1.f);
-    float curve = (luma - 0.50f) * luma * (1.f - luma);
-    float sat = (1.f + 0.07f * min(t, 1.5f)) * saturation;
-    return half3(saturate(mix(float3(luma), color, sat) + cAmt * curve));
+    float3 outLin = saturate((rest + agxOutset * insetMix) * y);
+    // The sRGB curve, blended into a plain power near black.
+    float3 stops = log2(max(outLin, 1.e-7f));
+    half3 color = 1.055h * exp2(half3(stops * (1.f / 2.4f))) - 0.055h;
+    if (any(outLin < 0.026f)) {
+        half3 lit = select(color, half3(outLin * 12.92f), outLin <= 0.0031308f);
+        color = mix(exp2(half3(stops * (1.f / 2.08f))), lit, half3(smoothstep(0.002f, 0.026f, outLin)));
+    }
+    half luma = dot(color, half3(0.2126h, 0.7152h, 0.0722h));
+    half darkGuard = smoothstep(0.02h, 0.16h, luma);
+    half amount = half(0.34f * min(t, 1.5f)) * darkGuard + half(1.05f * (contrast - 1.f));
+    half curve = (luma - 0.5h) * luma * (1.h - luma);
+    half sat = half((1.f + 0.07f * min(t, 1.5f)) * saturation);
+    return saturate(mix(half3(luma), color, sat) + amount * curve);
+}
+
+// The curve is a lookup by the logarithm of each channel. The table ends at 16 times white.
+constant uint toneSize = 64;
+constant float toneStops = 16.f, toneScale = 4096.f;
+
+kernel void tabulateTone(texture3d<half, access::write> table [[texture(0)]], constant float4 &look [[buffer(0)]],
+                         uint3 index [[thread_position_in_grid]]) {
+    float3 light = (exp2(float3(index) * (toneStops / float(toneSize - 1))) - 1.f) / toneScale;
+    table.write(half4(agxToneMap(light, look.x, look.y, look.z, look.w), 1.h), index);
+}
+
+inline half3 toneMap(half3 light, texture3d<half> table) {
+    float3 stops = log2(1.f + toneScale * float3(light));
+    return table.sample(smoothEdge, stops * (float(toneSize - 1) / (toneStops * float(toneSize))) + 0.5f / float(toneSize), level(0)).rgb;
 }
 
 // False when MetalFX takes over the temporal pass and reads the graded frame.
@@ -1673,15 +1841,42 @@ inline half3 grade(half3 color, texture2d<half> lut) {
                half(fract(cube.b)));
 }
 
-fragment Resolved resolve(ScreenPosition input [[stage_in]], constant Resolve &uniforms [[buffer(0)]],
+// All of these run straight across the screen.
+struct ResolvePosition {
+    float4 position [[position]];
+    float2 uv [[center_no_perspective]];
+    float4 origin [[center_no_perspective]];
+    float4 previous [[center_no_perspective, function_constant(temporal)]];
+    float3 place [[center_no_perspective]];
+    // Where the direction lies on images from earlier cameras.
+    float3 cloud [[center_no_perspective]], glow [[center_no_perspective]];
+    float3 fog [[center_no_perspective, function_constant(volumetric)]];
+};
+
+vertex ResolvePosition resolveScreen(uint index [[vertex_id]], constant Resolve &uniforms [[buffer(0)]]) {
+    float2 point = float2(index == 1 ? 3 : -1, index == 2 ? 3 : -1), uv = point * float2(0.5f, -0.5f) + 0.5f;
+    float4 clip = float4(point, 0, 1);
+    ResolvePosition result = {};
+    result.position = clip;
+    result.uv = uv;
+    result.origin = uniforms.inverse * clip;
+    if (temporal) result.previous = uniforms.reprojection * clip;
+    result.place = (uniforms.shadeMap * clip).xyw;
+    result.cloud = uniforms.cloudMap * float3(uv, 1.f);
+    result.glow = uniforms.glowMap * float3(uv, 1.f);
+    if (volumetric) result.fog = uniforms.fogMap * float3(uv, 1.f);
+    return result;
+}
+
+fragment Resolved resolve(ResolvePosition input [[stage_in]], constant Resolve &uniforms [[buffer(0)]],
                           texture3d<half> fog [[texture(6), function_constant(volumetric)]],
                           texture2d<half> clouds [[texture(7), function_constant(stormClouds)]],
-                          texture2d<half> transmission [[texture(8), function_constant(atmospheric)]],
                           texture2d<half, access::read> blueNoise [[texture(9)]],
                           texture2d<half> scene [[texture(0)]], depth2d<float> depth [[texture(1)]],
                           texture2d<half> history [[texture(2), function_constant(temporal)]], texture2d<half> glow [[texture(3)]],
                           texture2d<half> lut [[texture(4), function_constant(customTexture)]],
-                          texture2d<half> layers [[texture(5)]]) {
+                          texture2d<half> layers [[texture(5)]], texture2d<half> shade [[texture(10)]],
+                          texture3d<half> tones [[texture(11)]]) {
     float2 pixel = uniforms.size.xy, uv = input.uv;
     float currentDepth = depth.sample(texel, uv);
     half4 source = scene.sample(texel, uv);
@@ -1693,51 +1888,48 @@ fragment Resolved resolve(ScreenPosition input [[stage_in]], constant Resolve &u
     half3 outerY = scene.sample(texel, uv + float2(0, outside.y)).rgb;
     half3 low = min(center, min(min(horizontal, outerX), min(vertical, outerY)));
     half3 high = max(center, max(max(horizontal, outerX), max(vertical, outerY)));
-    float4 clip = float4(uv * float2(2, -2) + float2(-1, 1), currentDepth, 1);
-    float4 previous = uniforms.reprojection * clip;
-    half3 resolved = center;
-    if (temporal && uniforms.size.z > 0 && previous.w > 0 && all(abs(previous.xy) <= previous.w)) {
-        float3 projected = previous.xyz / previous.w;
-        float2 prior = projected.xy * float2(0.5f, -0.5f) + 0.5f;
-        half4 sample = history.sample(smoothEdge, prior);
-        float priorDepth = (exp2(float(sample.a) * 13.f) - 1.f) / 8191.f;
-        if (abs(priorDepth - projected.z) <= max(0.000005f, projected.z * 0.035f)) {
-            half3 clamped = clamp(sample.rgb, low, high);
-            float motion = length((prior - uv) / pixel);
-            half blend = half(mix(0.84f, 0.27f, smoothstep(0.f, 18.f, motion)));
-            half3 change = abs(center - clamped);
-            half residual = length(max(change - 0.5h * (high - low), 0.h));
-            half trust = (1.h - smoothstep(0.11h, 0.27h, residual)) * exp(-1.4h * length(change));
-            resolved = mix(center, clamped, blend * trust);
+    half3 resolved = center, sharpened = center;
+    // Neither the history nor sharpening shows where a pixel looks like its neighbors.
+    if (any(high - low > 2.5h / 255.h)) {
+        if (temporal && uniforms.size.z > 0) {
+            // Texture coordinates and depth in the last frame.
+            float4 previous = input.previous + uniforms.reprojection[2] * currentDepth;
+            float3 prior = previous.xyz / previous.w;
+            half4 sample = history.sample(smoothEdge, prior.xy, level(0));
+            float code = 8191.f * prior.z, last = float(exp2(sample.a * 13.h)) - 1.f;
+            if (previous.w > 0.f && all(prior.xy == saturate(prior.xy)) && abs(last - code) <= max(0.041f, code * 0.035f)) {
+                half3 clamped = clamp(sample.rgb, low, high);
+                float2 shift = (prior.xy - uv) / (18.f * pixel);
+                half motion = half(saturate(dot(shift, shift)));
+                half blend = 0.84h - 0.57h * motion * (2.h - motion);
+                half3 change = abs(center - clamped), excess = max(change - 0.5h * (high - low), 0.h);
+                half residual = saturate(dot(excess, excess) * 16.4h - 0.2h);
+                half trust = (1.h - residual * (1.5h - 0.5h * residual)) * exp(-1.4h * length(change));
+                resolved = mix(center, clamped, blend * trust);
+            }
+        }
+        half3 weight = -half(uniforms.effects.z) * sqrt(saturate(min(low, 1.h - high) / max(high, 0.001h)));
+        half3 sum = horizontal + outerX + vertical + outerY;
+        sharpened = clamp((resolved + weight * sum) / (1.h + 4.h * weight), low, high);
+        if (temporal) {
+            half3 across = horizontal - outerX;
+            half3 along = vertical - outerY;
+            half energy = dot(across, across) + dot(along, along);
+            half diagonal = 2.h * abs(dot(across, along)) / (energy + 0.015h);
+            sharpened = mix(sharpened, sum * 0.25h, 0.375h * diagonal * diagonal);
         }
     }
-    half3 weight = -half(uniforms.effects.z) * sqrt(saturate(min(low, 1.h - high) / max(high, 0.001h)));
-    half3 sum = horizontal + outerX + vertical + outerY;
-    half3 sharpened = clamp((resolved + weight * sum) / (1.h + 4.h * weight), low, high);
-    if (temporal) {
-        half3 across = horizontal - outerX;
-        half3 along = vertical - outerY;
-        half energy = dot(across, across) + dot(along, along);
-        half diagonal = 2.h * abs(dot(across, along)) / (energy + 0.015h);
-        sharpened = mix(sharpened, sum * 0.25h, 0.375h * diagonal * diagonal);
-    }
-    float4 origin = uniforms.inverse[0] * clip.x + uniforms.inverse[1] * clip.y + uniforms.inverse[3];
+    float4 origin = input.origin;
     float4 sample = origin + uniforms.inverse[2] * currentDepth;
     float3 point = sample.xyz / max(1.e-6f, sample.w);
-    float3 stepX = dfdx(point), stepY = dfdy(point);
-    float3 axis = cross(stepX, stepY);
-    float footprint = max(dot(stepX, stepX), dot(stepY, stepY));
     float distance = length(point);
     half3 radiance = sharpened * sharpened;
-    bool sky = currentDepth <= 0.f && uniforms.size.w == 0.f;
-    if (sky) {
-        half3 peak = max(radiance - half(skyKnee), 0.h);
-        radiance = min(radiance, half(skyKnee)) + peak / max(1.h - half(skyCurve) * peak, 0.06h);
-    }
-    if (currentDepth > 0.f && distance < 96.f && footprint < 0.0004f * distance * distance && dot(axis, axis) > 1.e-16f) {
-        float3 normal = normalize(axis);
-        if (dot(normal, point) > 0.f) normal = -normal;
-        radiance *= ambient(uv, origin, point, normal, distance, depth, scene, uniforms);
+    if (currentDepth <= 0.f && uniforms.size.w == 0.f) radiance = brightSky(radiance);
+    half3 glowing = 0.h;
+    if (brightest(radiance) > glareStart) glowing = glare(radiance, currentDepth <= 0.f);
+    if (currentDepth > 0.f && distance < 96.f) {
+        float3 place = input.place + uniforms.shadeMap[2].xyw * currentDepth;
+        radiance *= contactShade(shade, place.xy / place.z, sample.w / place.z);
     }
     if (uniforms.size.w && currentDepth > 0.f) {
         float3 ratio = biomeWaterRatio(uniforms.waterTint);
@@ -1747,29 +1939,40 @@ fragment Resolved resolve(ScreenPosition input [[stage_in]], constant Resolve &u
         float3 ext = float3(0.052f, 0.025f, 0.017f) * mix(float3(1.f), 1.f / ratio, 0.55f) * turbidity;
         radiance = mix(half3(scatterLin), radiance, half3(exp(-distance * max(0.15f, 2.f - uniforms.water.x) * ext)));
     }
-    half4 light = glow.sample(smoothEdge, uv, level(0));
-    float facing = saturate(1.f - length(uv - uniforms.sun.xy));
+    half4 light = glow.sample(smoothEdge, input.glow.xy / input.glow.z, level(0));
     half3 shafts = 0;
     if (!volumetric && uniforms.sun.w > 0.f) {
+        float facing = saturate(1.f - length(uv - uniforms.sun.xy));
         shafts = half3(1, 0.85h, 0.53h) * light.a * half(uniforms.sun.w * (1.f - exp(-distance * 0.018f))
                * (0.025f + 0.13f * pow(facing, 6.f)));
     }
     half3 headroom = currentDepth > 0.f ? saturate(1.h - radiance) : half3(1);
-    radiance += headroom * (shafts * half(uniforms.effects.y)) + light.rgb * half(0.085f * uniforms.color.w);
+    radiance += headroom * (shafts * half(uniforms.effects.y)) + (light.rgb + glowing) * half(0.085f * uniforms.color.w);
     if (uniforms.cloud.y > 0.f) {
-        float3 direction = normalize(origin.xyz * uniforms.inverse[2].w - uniforms.inverse[2].xyz * origin.w);
-        if (stormClouds) radiance = upperClouds(radiance, direction, currentDepth > 0 ? distance : uniforms.cloud.y, uniforms, clouds, transmission);
-        radiance = throughClouds(radiance, uv, direction, currentDepth > 0 ? distance : uniforms.cloud.y, uniforms, layers);
+        // Seen from below, everything under the layer is in front of it. The same holds from above for what towers over it.
+        float2 margin = float2(0.f, cloudHeight) + uniforms.cloud.x;
+        bool clear = currentDepth > 0.f && ((point.y < margin.x && margin.x > 0.f) || (point.y > margin.y && margin.y < 0.f));
+        if (stormClouds && uniforms.weather.x > 0.1f) {
+            float3 direction = normalize(origin.xyz * uniforms.inverse[2].w - uniforms.inverse[2].xyz * origin.w);
+            radiance = rainCurtain(radiance, direction, currentDepth > 0 ? distance : uniforms.cloud.y, uniforms, clouds);
+        }
+        if (!clear) {
+            float2 place = input.cloud.xy / input.cloud.z;
+            if (currentDepth > 0.f) {
+                radiance = throughClouds(radiance, place, point / distance, distance, uniforms, layers);
+            } else {
+                half4 cloud = layers.sample(smoothEdge, place, level(0));
+                radiance = radiance * cloud.a + cloud.rgb;
+            }
+        }
     }
     if (volumetric) {
         float layer = sqrt(saturate((currentDepth > 0.f ? distance : mistRange) / mistRange));
         float slice = (layer * (fog.get_depth() - 1) + 0.5f) / fog.get_depth();
-        float4 fogClip = uniforms.fogMap * clip;
-        float2 fogUV = fogClip.xy / fogClip.w * float2(0.5f, -0.5f) + 0.5f;
-        half4 scattering = fog.sample(smoothEdge, float3(fogUV, slice), level(0));
+        half4 scattering = fog.sample(smoothEdge, float3(input.fog.xy / input.fog.z, slice), level(0));
         radiance = radiance * scattering.a + scattering.rgb;
     }
-    half3 color = agxToneMap(float3(radiance), uniforms.color.x, uniforms.tone.x, uniforms.tone.y, uniforms.color.z);
+    half3 color = toneMap(radiance, tones);
     if (customTexture) color = grade(color, lut);
     half2 dither = blueNoise.read(uint2(input.position.xy) & 127u).rg;
     color = saturate(color + (dither.x + dither.y - 1.h) * (0.5h / 255.h));

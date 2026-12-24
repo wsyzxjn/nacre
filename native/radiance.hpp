@@ -13,11 +13,14 @@ struct Radiance {
     }
 
     std::array<Pipeline, traceCount> tracing = {};
-    Pipeline composite, capture, seed, svgfStep1, svgfStep3;
-    ComputePipeline blockPass;
+    std::array<Pipeline, 2> composite = {}; // without and with lamps
+    std::array<Pipeline, 2> mirrors = {};   // without and with entities
+    Pipeline marking, casting, seed, svgfStep1, svgfStep3;
+    id<MTLDepthStencilState> marks, marked;
+    ComputePipeline blockPass, blockFilter;
     id<MTLIntersectionFunctionTable> blockTable;
     Buffer blockBound, blockBoundMask, shadowState;
-    Texture samples, history, local, reflection, svgfOut, svgfFinal, levels;
+    Texture samples, history, local, casts, mask, reflection, svgfOut, svgfFinal, levels, blockVisible;
     std::array<Texture, 2> svgfGeo = {}, svgfMoments = {}, blockShadow = {};
     std::unique_ptr<RayDenoiser> denoiser;
     Irradiance cache;
@@ -28,12 +31,20 @@ struct Radiance {
     LocalLights lastLights = {}, lastLamps = {};
     simd_float3 sun = {};
     float lastMoon = 0, lastRain = 1;
-    uint sequence = 0, deferred = 0, holds = 0, filtered = 0;
+    uint sequence = 0, deferred = 0, filtered = 0, reflections = 0;
+    double traced = 0;
+    bool direct = false; // whether that found lamps, the sun or the moon
     uint peakSamples = 0, resets = 0;
     uint svgfIndex = 0, shadowIndex = 0, lastFieldVersion = 0, reactiveFrames = 0, fieldFrames = 0, driftFrames = 0;
     bool photo = false;
     bool glossy = false, shadowing = false, shadowPending = false, colored = false, dynamic = false;
-    bool active = false, valid = false, underwater = false, svgfReady = false;
+    bool active = false, valid = false, underwater = false, svgfReady = false, mapped = false;
+    float mirrorScale = 1, castScale = 1;
+    // Whether the eye was moving at the last trace. Its reflections and the shadows of entities then follow in every frame.
+    bool walking = false;
+    simd_float3 eye = {}; // in the last frame
+    uint fresh = 0;       // what of the light belongs to this frame, see LightFrame
+    simd_float4x4 moved = {}; // from the screen to that of the last trace, zero while they agree
 
     bool aligned(const View &view, simd_float3 shift, uint width, uint height) const {
         auto projection = last.clip;
@@ -51,8 +62,20 @@ struct Radiance {
         return true;
     }
 
-    void configure(uint flags) {
+    // Between two traces applyLight looks up where a point was at the time.
+    bool follows(const View &view, simd_float3 shift) {
+        simd_float3x3 map;
+        if (simd_length_squared(shift) >= 0.0625f || !turned(last, view, turnLimit, map)) return false;
+        moved = last.clip;
+        moved.columns[3] = simd_mul(last.clip, simd_make_float4(shift, 1.f));
+        moved = simd_mul(moved, view.inverse);
+        return true;
+    }
+
+    void configure(Compilation &pipelines, uint flags) {
         *this = {};
+        bool bent = flags & waterOptics;
+        flags &= ~waterOptics;
         if (!flags) return;
         photo = flags & accumulation;
         glossy = flags & glossySurfaces;
@@ -61,7 +84,7 @@ struct Radiance {
         dynamic = flags & dynamicLights;
         bool diffuse = (flags & bounceVolume) && !(flags & pathMode);
         bool cacheLights = (flags & dynamicLights) && ((flags & fogLighting) || ((flags & bounceVolume) && !photo));
-        if (diffuse || cacheLights) cache.configure(diffuse, cacheLights);
+        if (diffuse || cacheLights) cache.configure(pipelines, diffuse, cacheLights);
         auto options = [MTLFunctionConstantValues new];
         auto desc = [MTL4RenderPipelineDescriptor new];
         desc.vertexFunctionDescriptor = shader(@"screen");
@@ -69,11 +92,10 @@ struct Radiance {
         localFormat = flags & dynamicLights ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatR8Unorm;
         desc.colorAttachments[0].pixelFormat = sampleFormat;
         desc.colorAttachments[1].pixelFormat = localFormat;
-        if (glossy) desc.colorAttachments[2].pixelFormat = MTLPixelFormatRGBA8Unorm;
         bool nativeSvgf = (flags & bounceVolume) && !photo && !(flags & metalDenoise);
         if (nativeSvgf) {
-            desc.colorAttachments[3].pixelFormat = MTLPixelFormatRGBA8Unorm;
-            desc.colorAttachments[4].pixelFormat = MTLPixelFormatRG16Float;
+            desc.colorAttachments[2].pixelFormat = MTLPixelFormatRGBA8Unorm;
+            desc.colorAttachments[3].pixelFormat = MTLPixelFormatRG16Float;
         }
         for (bool sources : {false, true}) {
             uint mask = sources ? flags : flags & ~dynamicLights;
@@ -84,56 +106,80 @@ struct Radiance {
                 [options setConstantValue:&actors type:MTLDataTypeBool atIndex:8];
                 desc.fragmentFunctionDescriptor = shader(@"traceLight", options);
                 auto linked = [NSMutableArray arrayWithObject:shader(@"lightFoliage")];
-                if (glossy) [linked addObject:shader(@"foliage")];
                 if (actors) [linked addObject:shader(@"modelCutout")];
                 desc.fragmentStaticLinkingDescriptor.functionDescriptors = linked;
-                tracing[traceIndex(actors, sources)] = renderPipeline(desc);
+                pipelines.add(tracing[traceIndex(actors, sources)], desc);
             }
         }
-        uint basic = flags & ~waterOptics;
-        [options setConstantValue:&basic type:MTLDataTypeUInt atIndex:7];
-        auto resolve = screenDescriptor(shader(@"applyLight", options));
-        composite = renderPipeline(resolve);
-        if (flags & waterOptics) {
-            [options setConstantValue:&flags type:MTLDataTypeUInt atIndex:7];
-            resolve.fragmentFunctionDescriptor = shader(@"applyLight", options);
-            resolve.colorAttachments[1].pixelFormat = colorFormat;
-            capture = renderPipeline(resolve);
+        [options setConstantValue:&flags type:MTLDataTypeUInt atIndex:7];
+        if (flags & entityShadows) {
+            auto cast = screenDescriptor(shader(@"traceCast", options), MTLPixelFormatR8Unorm);
+            cast.fragmentStaticLinkingDescriptor.functionDescriptors = @[shader(@"modelCutout")];
+            pipelines.add(casting, cast);
+            cast = screenDescriptor(shader(@"markCast"), MTLPixelFormatR8Unorm);
+            cast.vertexFunctionDescriptor = shader(@"markScreen");
+            cast.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
+            pipelines.add(marking, cast);
+            auto state = [MTLDepthStencilDescriptor new];
+            state.depthWriteEnabled = YES;
+            marks = [device newDepthStencilStateWithDescriptor:state];
+            state.depthWriteEnabled = NO;
+            state.depthCompareFunction = MTLCompareFunctionLess;
+            marked = [device newDepthStencilStateWithDescriptor:state];
+        }
+        for (bool actors : {false, true}) {
+            if (!glossy || (actors && !(flags & entityShadows))) continue;
+            [options setConstantValue:&actors type:MTLDataTypeBool atIndex:8];
+            auto mirror = screenDescriptor(shader(@"traceMirror", options), MTLPixelFormatRGBA8Unorm);
+            auto linked = [NSMutableArray arrayWithObject:shader(@"foliage")];
+            if (actors) [linked addObject:shader(@"modelCutout")];
+            mirror.fragmentStaticLinkingDescriptor.functionDescriptors = linked;
+            pipelines.add(mirrors[actors], mirror);
+        }
+        for (bool sources : {false, true}) {
+            if (sources && !(flags & dynamicLights)) continue;
+            uint mask = sources ? flags : flags & ~dynamicLights;
+            [options setConstantValue:&mask type:MTLDataTypeUInt atIndex:7];
+            auto resolve = screenDescriptor(shader(@"applyLight", options));
+            besideWater(resolve.colorAttachments, bent);
+            pipelines.add(composite[sources], resolve);
         }
         if (shadowing) {
-            blockPass = computePipeline(@"traceBlockShadow", surfaceOptions(false, flags), @[shader(@"lightFoliage")]);
+            pipelines.add(blockPass, computeDescriptor(@"traceBlockShadow", surfaceOptions(false, flags), @[shader(@"lightFoliage")]));
+            pipelines.add(blockFilter, computeDescriptor(@"smoothBlockShadow"));
         }
         if (flags & metalDenoise) denoiser = std::make_unique<RayDenoiser>(flags);
         else if (nativeSvgf) {
             auto atrous = screenDescriptor(shader(@"svgfStep1"), MTLPixelFormatRGBA16Float);
-            svgfStep1 = renderPipeline(atrous);
+            pipelines.add(svgfStep1, atrous);
             atrous.fragmentFunctionDescriptor = shader(@"svgfStep3");
-            svgfStep3 = renderPipeline(atrous);
+            pipelines.add(svgfStep3, atrous);
         }
         else if ((flags & indirectLight) && !photo) {
             auto tile = [MTL4TileRenderPipelineDescriptor new];
             tile.tileFunctionDescriptor = shader(@"seedBounce");
             tile.threadgroupSizeMatchesTileSize = YES;
-            for (uint index = 0; index < 3u; ++index)
+            for (uint index = 0; index < 2u; ++index)
                 tile.colorAttachments[index].pixelFormat = desc.colorAttachments[index].pixelFormat;
-            seed = renderPipeline(tile);
+            pipelines.add(seed, tile);
         }
     }
 
     void trace(Command command, const Scene &scene, const View &view, const Lighting &environment,
-               const LocalLights &sources, uint quality, Texture color, Texture depth, Texture shadows, Texture lightmap,
-               Pipeline state, id<MTLIntersectionFunctionTable> table, id<MTLIntersectionFunctionTable> mirrors, float range, const Models *actors,
-               bool refresh, bool shadowDrawn, const LightField &field, const Guides &guides, const Motion &motion) {
+               const LocalLights &sources, uint quality, Texture depth, Texture shadows, Texture lightmap,
+               Pipeline state, id<MTLIntersectionFunctionTable> table, float range, const Models *actors, bool moving,
+               const Cadence &cadence, bool busy, const LightField &field, const Guides &guides, const Motion &motion) {
         constexpr float scales[] = {5, 4, 3, 2};
-        // Authored surface maps can put a sharp highlight on a single texel.
-        // Keep both the denser grid and the original reflection cadence there.
-        bool mapped = environment.surface.x != 0;
-        float scale = scales[quality];
-        if (photo) scale = 1;
-        else if (environment.surface.y & pathMode) scale = std::max(scale, 3.f);
-        else if (svgfStep1 && !mapped && quality == 3) {
-            // Keep 480 rows where possible, without going above half resolution.
-            scale = std::clamp(float(depth.height) / 480.f, 2.f, 3.f);
+        bool paths = environment.surface.y & pathMode;
+        float scale = photo ? 1.f : paths ? std::max(scales[quality], 3.f) : scales[quality];
+        // Authored surface maps can put a sharp highlight on a single texel. That takes the denser grid.
+        mapped = environment.surface.x != 0;
+        mirrorScale = scale;
+        // Keep 480 rows where possible, without going above half resolution.
+        castScale = std::max(scale, std::clamp(float(depth.height) / 480.f, 2.f, 3.f));
+        if (svgfStep1 && !paths && quality == 3) {
+            scale = castScale;
+            if (!mapped) mirrorScale = scale;
         }
         uint width = uint(std::ceil(depth.width / scale)), height = uint(std::ceil(depth.height / scale));
         if (local.width != width || local.height != height) {
@@ -152,9 +198,9 @@ struct Radiance {
                 fprintf(stderr, "NACRE_SVGF %ux%u fragment_atrous=2\n", width, height);
             }
             local = target(localFormat, width, height);
-            if (glossy) reflection = target(MTLPixelFormatRGBA8Unorm, width, height);
             if (shadowing) {
                 for (auto &texture : blockShadow) texture = computeImage(MTLPixelFormatRGBA16Unorm, width, height);
+                blockVisible = computeImage(MTLPixelFormatRG16Unorm, width, height);
                 shadowState = upload(vector<uint>{0u, (height + 7u) / 8u, 1u, (width + 7u) / 8u, 0u, 0u, 0u, 0u});
                 shadowIndex = 0;
                 shadowPending = false;
@@ -165,11 +211,6 @@ struct Radiance {
         bool wet = environment.settings.x != 0.f;
         bool reuse = valid && underwater == wet && simd_length_squared(shift) < 16.f &&
                      simd_dot(sun, environment.sun.xyz) > 0.999f;
-        uint allowance = quality < 2 ? (shadowDrawn || refresh ? 2u : 1u) : uint(quality == 2 && refresh);
-        // Share the same 20 ms limit across tiers. Only a fixed camera with
-        // settled lighting can carry an extra frame through a terrain refresh.
-        if (quality >= 2 && !mapped && sequence > 6 && !reactiveFrames && view.sameCamera(last))
-            allowance = shadowDrawn || refresh ? 2u : 1u;
         bool sameLights = sources.count == lastLights.count &&
                          !memcmp(sources.sources, lastLights.sources, sources.count * sizeof(LocalLights::Source));
         auto lamps = field.reaching(sources);
@@ -183,15 +224,16 @@ struct Radiance {
         if (!sameLamps || fieldChanged || !sameMoon) reactiveFrames = 4u;
         if (fieldChanged) fieldFrames = 4u;
         if (std::abs(lastRain - environment.sun.w) > 1.e-4f) driftFrames = 32u;
-        if (!denoiser && !photo && reuse && holds < allowance && range == frame.sampling.w && sameLights && !fieldChanged &&
-            sameMoon && !driftFrames &&
-            std::abs(view.eyeTime.w - last.eyeTime.w) < 0.02f && aligned(view, shift, width, height)) {
+        moved = {};
+        fresh = 0;
+        if (!denoiser && !photo && reuse && !cadence.due(traced, busy) && (walking || simd_all(shift == 0.f)) &&
+            range == frame.sampling.w && !fieldFrames && !sources.movedFrom(lastLights, 0.1f) && sameMoon && !driftFrames &&
+            (aligned(view, shift, width, height) || follows(view, shift))) {
             shadowPending = false;
-            ++holds;
             ++deferred;
             return;
         }
-        holds = 0;
+        walking = moving;
         if (photo) {
             auto camera = simd_mul(motion.viewToClip, motion.worldToView);
             bool fixed = reuse && sameLights && !fieldChanged && simd_length_squared(shift) < 1.e-9f
@@ -207,12 +249,12 @@ struct Radiance {
         frame.offset = simd_make_float4(shift, float(reuse));
         frame.sampling = {1.f / depth.width, 1.f / depth.height, float(sequence & 255u), range};
         frame.progress.y = fieldFrames ? 2u : movingLamp && sameMoon ? 3u : reactiveFrames ? 1u : 0u;
-        frame.progress.z = svgfReady ? 1u : 0u;
+        frame.progress.z = uint(svgfReady) | uint(!moving) << 1;
         frame.progress.w = driftFrames > 0u ? 1u : 0u;
         bool filter = seed && !reuse && environment.settings.y > 0.f && environment.sunlight.w > 0.01f;
         uint prev = svgfIndex, curr = svgfIndex ^ 1u;
         if (history) std::swap(samples, history);
-        auto pass = colorPass({samples, local, reflection, svgfGeo[curr], svgfMoments[curr]});
+        auto pass = colorPass({samples, local, svgfGeo[curr], svgfMoments[curr]});
         if (filter) pass.tileWidth = pass.tileHeight = 32;
         auto encoder = renderEncoder(command, pass, false);
         encoder.label = @"Nacre light transport";
@@ -240,12 +282,6 @@ struct Radiance {
             bindTexture(encoder, cache.activeMoments(), 20);
         }
         if (cache.lamps && sources.count) bindTexture(encoder, cache.lamps, 19);
-        if (glossy) {
-            resident(mirrors);
-            [arguments(MTLRenderStageFragment) setResource:mirrors.gpuResourceID atBufferIndex:14];
-            bindTexture(encoder, scene.blueNoise, 15);
-            bindTexture(encoder, color, 18);
-        }
         if (environment.surface.y & (bounceVolume | glossySurfaces | blockShadows)) guides.bind(encoder);
         drawScreen(encoder);
         if (filter) {
@@ -284,6 +320,11 @@ struct Radiance {
             pipeline(benc, blockPass);
             [benc dispatchThreadgroupsWithIndirectBuffer:shadowState.gpuAddress
                 threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+            betweenDispatches(benc);
+            bindCompute({blockShadow[currShadow], blockVisible});
+            pipeline(benc, blockFilter);
+            [benc dispatchThreadgroupsWithIndirectBuffer:shadowState.gpuAddress
+                threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
             [benc barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit
                 visibilityOptions:MTL4VisibilityOptionDevice];
             [benc fillBuffer:shadowState range:NSMakeRange(0, sizeof(uint)) value:0];
@@ -309,6 +350,8 @@ struct Radiance {
         if (shadowing || dynamic || colored) levels = lightmap;
         if (denoiser) denoiser->run(command, view, last, reuse, guides, motion, samples, depth);
         ++sequence;
+        traced = cadence.now;
+        direct = environment.localRange > 0.f || environment.casts();
         last = view;
         lastLights = sources;
         sun = environment.sun.xyz;
@@ -318,14 +361,81 @@ struct Radiance {
         valid = true;
     }
 
-    void apply(Encoder encoder, const View &view, const Lighting &environment, const Guides &guides, const LightField &field, Texture fallbackField, bool snapshot) const {
-        pipeline(encoder, snapshot ? capture : composite);
+    void cast(Command command, const View &view, const Lighting &environment, Texture depth, Texture shadows,
+              const Models &actors, const Guides &guides) {
+        uint width = uint(std::ceil(depth.width / castScale)), height = uint(std::ceil(depth.height / castScale));
+        if (casts.width != width || casts.height != height) {
+            casts = target(MTLPixelFormatR8Unorm, width, height);
+            mask = target(MTLPixelFormatDepth16Unorm, width, height, MTLStorageModeMemoryless);
+        }
+        auto pass = colorPass({casts}, MTLLoadActionClear);
+        depthTarget(pass, mask, MTLLoadActionDontCare);
+        pass.depthAttachment.storeAction = MTLStoreActionDontCare;
+        auto encoder = renderEncoder(command, pass, false);
+        encoder.label = @"Nacre entity shadows";
+        actors.bind(casting, 4);
+        auto onSunMap = simd_mul(environment.light, view.inverse);
+        constants<MTLRenderStageVertex>(onSunMap);
+        constants<MTLRenderStageFragment>(onSunMap, 1);
         constants<MTLRenderStageFragment>(view);
         constants<MTLRenderStageFragment>(frame, 2);
+        constants<MTLRenderStageFragment>(environment, 5);
+        bindTexture(encoder, depth, 1);
+        bindTexture(encoder, shadows, 3);
+        if (environment.surface.y & guideMask) guides.bind(encoder);
+        for (auto [state, test] : {std::pair{marking, marks}, {casting, marked}}) {
+            pipeline(encoder, state);
+            hold(test);
+            [encoder setDepthStencilState:test];
+            drawScreen(encoder);
+        }
+        [encoder endEncoding];
+        fresh |= 2u;
+    }
+
+    // Between two traces the reflections may wait while the eye stays in place, except for those of authored maps. A
+    // highlight on a single texel takes a ray in every frame of the temporal filter to settle.
+    bool mirrorDue(const Cadence &cadence, uint quality) const {
+        return glossy && (traced == cadence.now || walking || (mapped && (quality > 1 || moved.columns[3].w != 0.f)));
+    }
+
+    void reflect(Command command, const Scene &scene, const View &view, const Lighting &environment, Texture color, Texture depth,
+                 Texture lightmap, id<MTLIntersectionFunctionTable> table, const Models *actors, const Guides &guides) {
+        uint width = uint(std::ceil(depth.width / mirrorScale)), height = uint(std::ceil(depth.height / mirrorScale));
+        if (reflection.width != width || reflection.height != height) reflection = target(MTLPixelFormatRGBA8Unorm, width, height);
+        auto state = mirrors[actors != nullptr];
+        auto encoder = screenPass(command, @"Nacre reflections", state, {reflection});
+        auto shown = frame;
+        shown.sampling.z = float(reflections++ & 255u);
+        if (actors) actors->bind(state, 3);
+        constants<MTLRenderStageFragment>(view);
+        constants<MTLRenderStageFragment>(shown, 2);
+        constants<MTLRenderStageFragment>(environment, 5);
+        bindTracing(MTLRenderStageFragment, scene.world, scene.mask, table);
+        bindBuffer<MTLRenderStageFragment>(scene.bases, 3);
+        bindTexture(encoder, scene.atlas, 0);
+        bindTexture(encoder, depth, 1);
+        bindTexture(encoder, lightmap, 4);
+        bindTexture(encoder, scene.blueNoise, 15);
+        bindTexture(encoder, color, 18);
+        guides.bind(encoder);
+        finishScreen(encoder);
+        fresh |= 1u;
+    }
+
+    void apply(Encoder encoder, const View &view, const Lighting &environment, const Guides &guides, const LightField &field, Texture fallbackField) const {
+        pipeline(encoder, composite[dynamic && environment.localRange > 0.f]);
+        constants<MTLRenderStageFragment>(view);
+        auto shown = frame;
+        shown.previous = moved;
+        shown.offset.w = moved.columns[3].w != 0.f;
+        shown.progress.z = fresh | (direct ? 4u : 0u);
+        constants<MTLRenderStageFragment>(shown, 2);
         constants<MTLRenderStageFragment>(environment, 5);
         bindTexture(encoder, svgfStep3 ? svgfFinal : samples, 1);
         bindTexture(encoder, local, 2);
         if (glossy) bindTexture(encoder, reflection, 5);
+        if (casting) bindTexture(encoder, casts ?: local, 13);
         if (svgfStep3) bindTexture(encoder, svgfGeo[svgfIndex], 6);
         if (colored) {
             Texture lampField = (field.properties & Field::emission ? field.radiance : field.cells) ?: fallbackField;
@@ -338,7 +448,7 @@ struct Radiance {
             if (shadowPending)
                 [encoder barrierAfterQueueStages:MTLStageDispatch | MTLStageBlit beforeStages:MTLStageFragment
                     visibilityOptions:MTL4VisibilityOptionDevice];
-            bindTexture(encoder, blockShadow[shadowIndex], 11);
+            bindTexture(encoder, blockVisible, 11);
             bindBuffer<MTLRenderStageFragment>(shadowState, 13);
             simd_uint4 info = {shadowIndex, sequence, 0u, 0u};
             constants<MTLRenderStageFragment>(info, 14);

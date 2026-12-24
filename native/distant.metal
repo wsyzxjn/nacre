@@ -389,7 +389,7 @@ fragment half4 shadeDistant(DistantPixel input [[stage_in]], constant DistantFra
         lit = applyAerial(lit, input.relative, distance, 0.f, fallbackHaze, light);
         if (rangeFog > 0.f) lit = mix(lit, horizonHaze, rangeFog);
     } else if (otherWorld && light.haze.w == 0.f) {
-        lit = nonOverworldFog(lit, input.relative, distance, rangeFog, fallbackHaze, light);
+        lit = applyAerial(lit, input.relative, distance, rangeFog, fallbackHaze, light);
     } else {
         float amount = max(airHaze(distance, frame.eye.w, light), rangeFog);
         lit = mix(lit, horizonHaze, amount);

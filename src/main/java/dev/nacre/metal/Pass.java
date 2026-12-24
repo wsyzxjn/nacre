@@ -169,6 +169,9 @@ final class Pass implements RenderPassBackend {
     @Override public void setUniform(int index, Object value) {
         inputs[index] = value;
         changed |= 1L << index;
+        // A clear nobody has seen yet needs a pass of its own before the texture is sampled.
+        if (value instanceof TextureViewAndSampler sampled && sampled.view() instanceof Image.View view && view.image().cleared())
+            interrupt(view.image()::settle);
     }
 
     @Override public void pushConstants(ByteBuffer value) {
@@ -223,7 +226,7 @@ final class Pass implements RenderPassBackend {
             case INPUT_ATTACHMENT -> emit(TEXTURE, slot.texture(), ((Image.View)value).handle(), 0);
             case COMBINED_IMAGE_SAMPLER -> {
                 var combined = (TextureViewAndSampler)value;
-                emit(TEXTURE, slot.texture(), ((Image.View)combined.view()).handle(), 0);
+                emit(TEXTURE, slot.texture(), ((Image.View)combined.view()).handle(), pipeline.bindings.vertex >>> index & 1);
                 emit(SAMPLER, slot.sampler(), ((Sampler)combined.sampler()).handle(), 0);
             }
             case UNIFORM_BUFFER -> {
@@ -239,7 +242,7 @@ final class Pass implements RenderPassBackend {
                 long handle = texelViews.computeIfAbsent(new Range((GpuBufferSlice)value, decl.gpuFormat()), key ->
                         Bridge.texels(NacreFrame.read(key.slice.buffer()), key.slice.offset(), key.slice.length(),
                                 Formats.pixel(key.format), key.format.blockSize()));
-                emit(TEXTURE, slot.texture(), handle, 0);
+                emit(TEXTURE, slot.texture(), handle, pipeline.bindings.vertex >>> index & 1);
             }
         }
     }

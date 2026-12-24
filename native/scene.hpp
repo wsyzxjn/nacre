@@ -163,6 +163,10 @@ struct Scene {
     Origin anchor = {};
     uint visible = 0;
     vector<TransparentRun> transparent;
+    // The main view lists its sections from near to far. Where the batches of each start, by layer.
+    struct Reach { float distance; std::array<uint, 2> first; };
+    vector<Reach> reaches;
+    simd_float3 reachEye = {};
     static constexpr auto usage = MTLAccelerationStructureUsagePreferFastIntersection;
 
     Scene(Texture water, Texture sky, Texture blue)
@@ -182,6 +186,24 @@ struct Scene {
 
     simd_float3 place(const Origin &origin) const {
         return {float(origin[0] - anchor[0]), float(origin[1] - anchor[1]), float(origin[2] - anchor[2])};
+    }
+
+    // How far a section may come closer than its center did when they were sorted. It spans 14 blocks from there, or 28 with
+    // models that stand out by half a section.
+    float slack(simd_float3 eye) const { return 29.f + simd_distance(eye, reachEye); }
+
+    // No terrain in view is closer than this.
+    float clearance(simd_float3 eye) const { return reaches.empty() ? INFINITY : std::max(0.f, reaches.front().distance - slack(eye)); }
+
+    // Everything within the range comes before the first index, everything beyond it from the second one on.
+    std::pair<size_t, size_t> divide(uint layer, simd_float3 eye, float range) const {
+        float margin = slack(eye);
+        auto from = [&](float limit) {
+            auto entry = std::lower_bound(reaches.begin(), reaches.end(), limit,
+                                          [](const Reach &item, float value) { return item.distance < value; });
+            return entry == reaches.end() ? SIZE_MAX : size_t(entry->first[layer]);
+        };
+        return {from(range + margin), from(range - margin)};
     }
 
     NSUInteger usedBytes() const { return vertexHeaps.usedBytes() + structureHeaps.usedBytes(); }
@@ -268,7 +290,7 @@ struct Scene {
         ::resident(scratch);
         if (!pending.offsets.empty()) {
             hold(pending.objects);
-            auto encoder = computePass(command, nil, MTLStageAccelerationStructure);
+            auto encoder = computePass(command, @"Nacre section structures", MTLStageAccelerationStructure);
             for (NSUInteger index = 0; index < pending.offsets.size(); ++index) {
                 auto offset = pending.offsets[index];
                 auto end = index + 1 < pending.offsets.size() ? pending.offsets[index + 1] : pending.bytes;
@@ -279,7 +301,7 @@ struct Scene {
         }
         if (top) {
             ::resident(world);
-            auto encoder = computePass(command, nil, MTLStageAccelerationStructure);
+            auto encoder = computePass(command, @"Nacre scene structure", MTLStageAccelerationStructure);
             [encoder buildAccelerationStructure:world descriptor:top
                 scratchBuffer:MTL4BufferRangeMake(scratch.gpuAddress + pending.bytes, sizes.buildScratchBufferSize)];
             [encoder barrierAfterStages:MTLStageAccelerationStructure beforeQueueStages:MTLStageFragment | MTLStageDispatch

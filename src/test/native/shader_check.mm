@@ -99,13 +99,13 @@ int main(int argc, char **argv) {
         }
         NSArray<NSString *> *functions = @[
             @"dispatchTerrain", @"emitTerrain", @"opaque", @"shadowCutout",
-            @"lake", @"atmosphere", @"dimensionSky",
-            @"traceLight", @"traceBlockShadow", @"applyLight", @"probeLight", @"probeLamp",
+            @"lake", @"repeatLake", @"tintedLake", @"atmosphere", @"dimensionSky",
+            @"traceLight", @"traceMirror", @"traceCast", @"markCast", @"markScreen", @"traceBlockShadow", @"smoothBlockShadow", @"copyScene", @"applyLight", @"probeLight", @"probeLamp",
             @"svgfStep1", @"svgfStep3", @"integrateFog", @"cloudAtlas",
-            @"volumetricClouds", @"bloomPrefilter", @"bloomDown", @"bloomUp",
-            @"resolve", @"restoreTerrain",
+            @"volumetricClouds", @"bloomPrefilter", @"bloomDown", @"bloomUp", @"bloomMerge", @"occlusion",
+            @"tabulateTone", @"resolveScreen", @"resolve", @"restoreTerrain",
             @"dispatchDistant", @"emitDistant", @"emitMountain", @"shadeDistant", @"compositeDistant",
-            @"skyTransmittance", @"skyMultipleScattering", @"skyRadiance", @"skyAerial",
+            @"skyTransmittance", @"skyMultipleScattering", @"skyRadiance", @"skyAerial", @"mapEndVeils",
             @"coverage", @"spreadLight", @"collectEmitters", @"bucketEmitters", @"modelBounds"
         ];
         uint checked = 0;
@@ -132,17 +132,25 @@ int main(int argc, char **argv) {
                 if (!specialize(library, name, values, profile.name)) return 6;
                 ++checked;
             }
-            // Alpha-tested terrain, and the resolve that hands its frame to MetalFX.
+            // Alpha-tested terrain lit at its corners, and the resolve that hands its frame to MetalFX.
             [values setConstantValue:&on type:MTLDataTypeBool atIndex:1];
             [values setConstantValue:&off type:MTLDataTypeBool atIndex:11];
-            for (NSString *name in @[@"opaque", @"resolve"]) {
+            bool land = !profile.shadowMesh;
+            [values setConstantValue:&land type:MTLDataTypeBool atIndex:12];
+            [values setConstantValue:&land type:MTLDataTypeBool atIndex:13];
+            auto split = land ? @[@"emitFar", @"farLand"] : @[];
+            for (NSString *name in [@[@"emitTerrain", @"opaque", @"resolveScreen", @"resolve"] arrayByAddingObjectsFromArray:split]) {
                 if (!specialize(library, name, values, profile.name)) return 6;
                 ++checked;
             }
+            [values setConstantValue:&off type:MTLDataTypeBool atIndex:12];
+            [values setConstantValue:&off type:MTLDataTypeBool atIndex:13];
             uint submerged = effects | Feature::submergedView;
             [values setConstantValue:&submerged type:MTLDataTypeUInt atIndex:7];
-            if (!specialize(library, @"lake", values, profile.name)) return 6;
-            ++checked;
+            for (NSString *name in @[@"lake", @"repeatLake", @"tintedLake"]) {
+                if (!specialize(library, name, values, profile.name)) return 6;
+                ++checked;
+            }
             // Before the first ray scene is published, water and glass share a raster-only pass.
             uint fullRate = 0;
             [values setConstantValue:&off type:MTLDataTypeBool atIndex:0];

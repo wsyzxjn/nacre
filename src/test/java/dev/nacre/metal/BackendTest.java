@@ -159,6 +159,30 @@ class BackendTest {
         }
     }
 
+    @Test void aClearWaitsForTheFirstReaderAndSurvivesItsTexture() {
+        try (var texture = gpu.createTexture("late",TARGET,GpuFormat.RGBA8_UNORM,16,16,1,1);
+             var view = gpu.createTextureView(texture,0,1);
+             var out = gpu.createBuffer(null,BUFFER,16*16*4)) {
+            var image = (Image)texture;
+            gpu.commands.clearColorTexture(texture,new Vector4f(1,0,0,1));
+            submit();
+            assertTrue(image.cleared());
+            NacreFrame.overwrite(texture);
+            assertFalse(image.cleared());
+            gpu.commands.clearColorTexture(texture,new Vector4f(0,0,1,1));
+            gpu.commands.clearColorTexture(texture,new Vector4f(0,1,0,1));
+            texture.close();
+            Bridge.transfer(((Image.View)view).handle(),0,0,0,0,16,16,out.handle(),0,64,false);
+            submit();
+            byte[] rgba = read(out);
+            for (int i=0; i<rgba.length; i+=4) {
+                assertEquals(0, rgba[i]&255);
+                assertEquals(255, rgba[i+1]&255);
+                assertEquals(0, rgba[i+2]&255);
+            }
+        }
+    }
+
     @Test void closedBuffersReturnTheirMemory() {
         int size = 32 << 20;
         submit();

@@ -173,10 +173,9 @@ struct ScreenEffects {
         Texture input = result ?: source;
         float power = result ? 0 : sharpness;
         State pipeline = state;
-        gpu->passes->backdrop = output;
-        gpu->passes->stretch = [input, pipeline, power](Render pass) {
+        gpu->passes->backdrop = PassState::Backdrop{output, nil, {input}, [input, pipeline, power](Render pass) {
             drawTo(pass, pipeline, input, nil, &power, sizeof(power));
-        };
+        }};
     }
 
     void finish(Texture image, Texture hand, const float* camera, bool cut, bool hdr) {

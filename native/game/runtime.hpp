@@ -31,15 +31,14 @@ struct TerrainCache {
     Texture color, depth;
     Guides guides;
     simd_float4 sun = {}, weather = {};
-    float time = 0, localRange = 0;
-    uint age = 0, shadowRevision = 0;
-    bool nearby = false;
+    double drawn = 0;
+    float localRange = 0;
+    uint shadowRevision = 0;
+    bool valid = false, nearby = false;
 
-    static bool nearTerrain(const Scene &scene, simd_float3 eye) {
-        // Use the indirect lighting range. Outside it, copying the full
-        // material attachments can cost more than drawing the foreground.
+    static bool nearTerrain(const Scene &scene, simd_float3 eye, float range) {
         for (const auto &[origin, mesh] : scene.meshes)
-            if (mesh.active && boxDistance(scene.place(origin), eye) <= 24.f * 24.f) return true;
+            if (mesh.active && boxDistance(scene.place(origin), eye) <= range * range) return true;
         return false;
     }
 
@@ -52,7 +51,7 @@ struct TerrainCache {
         };
         if (!fixed || !light.haze.w || light.settings.x || light.localRange > float(Landscape::windRange) ||
             (renderer.features & (accumulation | metalDenoise))) {
-            age = 0;
+            valid = false;
             renderer.landscape(begin(renderer.color, renderer.depth, renderer.guides), view, Landscape::all);
             recording.park();
             return;
@@ -60,34 +59,36 @@ struct TerrainCache {
         if (color.width != renderer.width || color.height != renderer.height) {
             color = target(colorFormat, renderer.width, renderer.height);
             depth = target(MTLPixelFormatDepth32Float, renderer.width, renderer.height);
-            age = 0;
+            valid = false;
         }
         // Raindrops animate even on otherwise stationary blocks.
-        if ((renderer.features & wetGround) && (weather.y > 0.f) != (light.weather.y > 0.f)) age = 0;
-        if (!age) {
+        if ((renderer.features & wetGround) && (weather.y > 0.f) != (light.weather.y > 0.f)) valid = false;
+        if (!valid) {
             bool rain = (renderer.features & wetGround) && light.weather.y > 0.f;
-            nearby = !rain && nearTerrain(renderer.scene, view.eyeTime.xyz);
+            // Color and depth are copied anyway. Copying the material attachments as well can cost more than drawing the
+            // foreground, except within the range of the indirect lighting.
+            bool materials = local || (renderer.features & guideMask);
+            nearby = !rain && nearTerrain(renderer.scene, view.eyeTime.xyz, materials ? 24.f : float(Landscape::windRange));
         }
         // Pick up the new shadow map one frame later to separate the two
         // expensive draws. Edits and changes in lighting still take priority.
         bool shadow = nearby && renderer.shadowDrawn;
         bool changed = nearby && (localRange != light.localRange || (!shadow && shadowRevision != renderer.shadowUpdates));
-        float maxAge = nearby ? (shadow ? 1.f / 15.f : 0.05f) : 0.1f;
-        if (!age || age >= 24 || changed || std::abs(view.eyeTime.w - time) >= maxAge ||
-            simd_distance_squared(sun, light.sun) > 1.e-6f || simd_any(simd_abs(weather - light.weather) > 0.001f)) {
+        float maxAge = shadow ? 0.12f : 0.1f;
+        if (!valid || changed || renderer.cadence.now - drawn >= maxAge ||
+            simd_distance_squared(sun, light.sun) > 1.e-6f || simd_any(simd_abs(weather - light.weather) > 0.004f)) {
             renderer.backgroundDrawn = true;
             if (nearby) guides.prepare(color, renderer.features, local);
             auto encoder = begin(color, depth, nearby ? guides : renderer.guides);
-            renderer.landscape(encoder, view, nearby ? Landscape::stationary : Landscape::background);
+            renderer.landscape(encoder, view, nearby ? Landscape::Part(Landscape::still | Landscape::remote) : Landscape::remote);
             recording.park();
-            time = view.eyeTime.w;
+            drawn = renderer.cadence.now;
             localRange = light.localRange;
             shadowRevision = renderer.shadowUpdates;
             sun = light.sun;
             weather = light.weather;
-            age = 0;
+            valid = true;
         }
-        ++age;
         auto encoder = begin(renderer.color, renderer.depth, renderer.guides);
         pipeline(encoder, renderer.terrainCopy(local, nearby));
         bindTexture(encoder, color, 0);
@@ -99,7 +100,7 @@ struct TerrainCache {
         hold(renderer.writeAll);
         [encoder setDepthStencilState:renderer.writeAll];
         drawScreen(encoder);
-        renderer.landscape(encoder, view, nearby ? Landscape::animated : Landscape::foreground);
+        renderer.landscape(encoder, view, nearby ? Landscape::moving : Landscape::nearby);
         recording.park();
     }
 };
@@ -132,8 +133,8 @@ struct Game {
         auto &scene = stream.scene;
         if (blocks == scene.atlas) return;
         scene.atlas = blocks;
-        renderer.radiance.valid = false;
-        if (renderer.post) renderer.post->valid = renderer.post->cloudValid = false;
+        renderer.radiance.valid = renderer.waterHistory.valid = false;
+        if (renderer.post) renderer.post->reset();
         NSUInteger words = (blocks.width * blocks.height + 31) / 32;
         scene.mask = allocate((words + 2) * sizeof(uint));
         renderer.bound = nil;
@@ -166,14 +167,16 @@ struct Game {
             uint rate = reflectionRate(quality);
             skyActive = renderer.panorama != nil;
             lutActive = renderer.grading != nil;
+            Compilation pipelines;
             if (changeTier || changeSky || ((renderer.features ^ profile.features) & (guideMask | waterLighting)))
-                renderer.configure(quality, profile.features);
-            if (distant && (changeSky || changeClouds)) distant->configure(skyActive, profile.features);
+                renderer.configure(pipelines, quality, profile.features);
+            if (distant && (changeSky || changeClouds)) distant->configure(pipelines, skyActive, profile.features);
             if (postEnabled && (changeTier || changeLut || changeAir))
-                renderer.post = std::make_unique<Post>(quality, lutActive, profile.features);
-            if (renderer.post) renderer.post->valid = renderer.post->cloudValid = false;
-            if (distant) distant->lastRefresh = 0;
-            renderer.configureFeatures(profile.features, rate);
+                renderer.post = std::make_unique<Post>(pipelines, quality, lutActive, profile.features);
+            if (renderer.post) renderer.post->reset();
+            if (distant) distant->valid = false;
+            renderer.configureFeatures(pipelines, profile.features, rate);
+            pipelines.finish();
             revision = profile.revision;
             fprintf(stderr, "NACRE_VISUALS revision=%u quality=%u shadow=%lu rate=%u effects=%u\n",
                     revision, quality, (unsigned long)renderer.shadows.depth.width, rate, profile.features);
@@ -198,7 +201,7 @@ struct Game {
         fixed = fixed && stream.modified.empty();
         bool shadowDirty = stream.changesShadow(view, frame.environment);
         if (shadowDirty) renderer.radiance.valid = false;
-        if (stream.publishRaster(view.eyeTime.xyz, input.visibility, frame.environment.settings.w)) terrain.age = 0;
+        if (stream.publishRaster(view.eyeTime.xyz, input.visibility, frame.environment.settings.w)) terrain.valid = false;
         stream.useRaster(command);
         hold(renderer.test);
         scene.pruneHeaps();
@@ -217,6 +220,8 @@ struct Game {
         renderer.cloudRange = profile.cloudRange;
         renderer.lights = input.lights;
         camera = view;
+        renderer.cadence.tick(view.eyeTime.w);
+        renderer.busy = false;
         renderer.illuminate(command, view, frame.environment, shadowDirty);
         bool localActive = renderer.environment.localRange > 0.f;
         renderer.guides.prepare(color, renderer.features, localActive);
@@ -288,8 +293,11 @@ extern "C" JNIEXPORT void JNICALL Java_dev_nacre_SurfaceAtlas_upload(
         };
         renderer.normals = read(normal);
         renderer.specular = read(specular);
-        if ((renderer.features & detailMaterials) && (renderer.normals != nil) != renderer.mapsBound)
-            renderer.configureFeatures(renderer.features, reflectionRate(game->quality));
+        if ((renderer.features & detailMaterials) && (renderer.normals != nil) != renderer.mapsBound) {
+            Compilation pipelines;
+            renderer.configureFeatures(pipelines, renderer.features, reflectionRate(game->quality));
+            pipelines.finish();
+        }
         fprintf(stderr, "NACRE_SURFACES maps=%d atlas=%dx%d\n", maps, width, height);
     });
 }
@@ -324,33 +332,41 @@ extern "C" JNIEXPORT void JNICALL Java_dev_nacre_MetalWorld_draw(
 }
 
 extern "C" JNIEXPORT jboolean JNICALL Java_dev_nacre_MetalWorld_drawTranslucent(
-        JNIEnv *env, jclass, jlong handle, jlong host, jlong nextDepth, jobject models, jint count) {
+        JNIEnv *env, jclass, jlong handle, jlong host, jlong nextColor, jlong nextDepth, jlong pastColor, jlong pastDepth,
+        jobject models, jint count) {
     return metal::call(env, [&] {
         auto game = reinterpret_cast<Game *>(handle);
         auto &renderer = game->renderer;
         Recording recording(host);
         bool water = renderer.scene.batches[2] && !renderer.environment.settings.x;
         auto draws = metal::values<ModelDraw>(env, models, count, "Invalid model buffer");
-        bool cast = (renderer.features & Models::sunShadows) &&
-                    (renderer.environment.sun.y > 0.015f || renderer.environment.moonlight.w > 0.01f);
-        bool reflect = renderer.features & (glossySurfaces | waterOptics);
+        bool cast = (renderer.features & Models::sunShadows) && renderer.environment.casts();
+        bool reflect = (renderer.features & glossySurfaces) || ((renderer.features & waterOptics) && renderer.scene.batches[2]);
         bool local = (renderer.features & localShadows) && renderer.lights.count;
         renderer.models.build(recording.command, {draws, (water || cast || reflect || local) && renderer.scene.world ? size_t(count) : 0},
-                              renderer.environment.light);
+                              game->camera, renderer.environment.light, renderer.cadence, renderer.busy || renderer.backgroundDrawn,
+                              renderer.radiance.active ? renderer.radiance.traced : INFINITY);
+        if (game->distant) game->distant->deliver(recording, renderer);
         bool distantDrawn = game->distant && game->distant->lastWork == game->frames;
-        renderer.traceLights(recording.command, game->camera, game->quality, distantDrawn || renderer.backgroundDrawn);
+        renderer.busy |= distantDrawn || renderer.backgroundDrawn;
+        renderer.traceLights(recording.command, game->camera, game->quality);
         bool refract = (renderer.features & waterOptics) && renderer.scene.batches[2];
         bool swap = water || renderer.radiance.active || refract;
         if (renderer.scene.batches[2] || swap) {
             game->stream.useRaster(recording.command);
             Texture other = metal::get<Texture>(nextDepth);
-            if (refract) renderer.prepareRefraction(recording.command, game->camera, other);
-            auto encoder = recording.main(renderer.color, swap ? other : renderer.depth, true, !swap || refract);
+            auto &history = renderer.waterHistory;
+            history.resize(renderer.width, renderer.height, renderer.features & waterOptics);
+            history.color = metal::get<Texture>(pastColor);
+            history.depth = metal::get<Texture>(pastDepth);
+            auto [record, slope] = !renderer.scene.batches[2] ? history.skip() :
+                history.advance(game->camera, game->frames, renderer.cadence,
+                                renderer.environment.settings.x != 0.f, renderer.motion.jitterX || renderer.motion.jitterY);
+            auto encoder = recording.main(swap ? metal::get<Texture>(nextColor) : renderer.color, swap ? other : renderer.depth,
+                                          !swap, !swap, nil, nil, nil, record, slope);
             renderer.bindTerrain(encoder);
-            if (refract) {
-                bindTexture(encoder, renderer.depth, 3);
-                renderer.water(encoder, game->camera);
-            } else renderer.translucent(encoder, game->camera, swap ? renderer.depth : other);
+            renderer.translucent(encoder, game->camera, swap ? renderer.depth : other, swap);
+            history.color = history.depth = nil;
             recording.park();
         }
         renderer.color = nil;
@@ -448,13 +464,14 @@ extern "C" JNIEXPORT void JNICALL Java_dev_nacre_MetalWorld_drawSunMap(
 }
 
 extern "C" JNIEXPORT jboolean JNICALL Java_dev_nacre_MetalWorld_reproject(
-        JNIEnv *env, jclass, jlong handle, jlong host, jfloat offsetX, jfloat offsetY, jobject frame, jlong maskRevision) {
+        JNIEnv *env, jclass, jlong handle, jlong host, jfloat offsetX, jfloat offsetY, jobject frame,
+        jlong maskRevision, jlong openedRevision) {
     return metal::call(env, [&] {
         auto game = reinterpret_cast<Game *>(handle);
         if (!game || !game->distant) return false;
-        auto uniforms = metal::values<DistantFrame>(env, frame, 1, "Invalid Nacre distant frame");
-        return game->distant->reuse(host, game->renderer, game->camera.eyeTime.w, game->frames,
-            game->quality, *uniforms, {offsetX, offsetY}, uint64_t(maskRevision));
+        auto uniforms = const_cast<DistantFrame *>(metal::values<DistantFrame>(env, frame, 1, "Invalid Nacre distant frame"));
+        return game->distant->reuse(host, game->renderer, game->frames,
+            game->quality, *uniforms, {offsetX, offsetY}, uint64_t(maskRevision), uint64_t(openedRevision));
     });
 }
 
@@ -470,6 +487,10 @@ extern "C" JNIEXPORT void JNICALL Java_dev_nacre_MetalWorld_distant(
         if (!game || maskW <= 0 || maskH <= 0) throw std::runtime_error(problem);
         auto mask = metal::values<uint8_t>(env, maskBuf, jlong(maskW) * maskH, problem);
         auto &distant = game->distantRenderer();
+        if (!count) {
+            distant.valid = false;
+            return;
+        }
         Recording recording(host);
         distant.draw(recording, game->renderer, game->camera.eyeTime.w, game->frames, halfResolution, game->quality,
             uint64_t(maskRevision), uint(maskW), uint(maskH), mask,

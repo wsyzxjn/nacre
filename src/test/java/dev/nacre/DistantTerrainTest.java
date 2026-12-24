@@ -38,6 +38,9 @@ import org.junit.jupiter.api.io.TempDir;
 import static org.junit.jupiter.api.Assertions.*;
 
 class DistantTerrainTest {
+    /** Every direction is in view. */
+    private static final Matrix4f EVERYWHERE = new Matrix4f().zero();
+
     private static StyleSpec solidStyle(int meanRGBA, int flags, byte cls, int emission) {
         FaceSpec face = new FaceSpec(1, flags);
         return new StyleSpec(new FaceSpec[]{face, face, face, face, face, face},
@@ -603,21 +606,21 @@ class DistantTerrainTest {
             visibility.put(64 + (column & 63), 1 << 31);
         }
         var low = new Vec3(0, 64, 0);
-        var complete = coverage.update(hidden, visibility, low, 192f, 0f);
+        var complete = coverage.update(hidden, visibility, low, 192f, 0f, EVERYWHERE);
         assertEquals(3, complete.width());
         assertTrue((complete.flags()[1] & 1) != 0);
         visibility.put(127, 1 << 3);
-        var gap = coverage.update(hidden, visibility, low, 192f, 0f);
+        var gap = coverage.update(hidden, visibility, low, 192f, 0f, EVERYWHERE);
         assertEquals(complete.width(), gap.width());
         assertEquals(0, gap.flags()[1]);
-        assertSame(gap, coverage.update(hidden, visibility, low, 192f, 0f));
+        assertSame(gap, coverage.update(hidden, visibility, low, 192f, 0f, EVERYWHERE));
         coverage.setResident(SectionPos.asLong(-1, 3, 1), true);
-        var upper = coverage.update(hidden, visibility, low, 192f, 0f);
+        var upper = coverage.update(hidden, visibility, low, 192f, 0f, EVERYWHERE);
         assertEquals(0, upper.flags()[1]);
         assertEquals(31, upper.flags()[4 * upper.width() + 1]);
         visibility.put(127, 0);
-        assertEquals(0, coverage.update(hidden, visibility, low, 192f, 0f).flags()[1]);
-        var high = coverage.update(hidden, visibility, new Vec3(0, 256, 0), 192f, 0f);
+        assertEquals(0, coverage.update(hidden, visibility, low, 192f, 0f, EVERYWHERE).flags()[1]);
+        var high = coverage.update(hidden, visibility, new Vec3(0, 256, 0), 192f, 0f, EVERYWHERE);
         assertEquals(5, high.height());
         assertEquals(complete.flags()[1], high.flags()[1]);
     }
@@ -631,29 +634,29 @@ class DistantTerrainTest {
         var eye = new Vec3(8, 72, 8);
 
         // Hidden sections are covered up to 48 blocks short of the search distance.
-        var inside = coverage.update(hidden, visibility, eye, 192f, 192f);
+        var inside = coverage.update(hidden, visibility, eye, 192f, 192f, EVERYWHERE);
         assertEquals(10, inside.width());
         assertTrue(inside.isFullyInterior(4, 3, 0, 1));
-        assertFalse(coverage.update(hidden, visibility, eye, 192f, 96f).isFullyInterior(4, 3, 0, 1));
+        assertFalse(coverage.update(hidden, visibility, eye, 192f, 96f, EVERYWHERE).isFullyInterior(4, 3, 0, 1));
         visibility.put(DistantProjection.visibilityIndex(11, 0), 1 << 3);
-        assertEquals(12, coverage.update(hidden, visibility, eye, 192f, 192f).width());
+        assertEquals(12, coverage.update(hidden, visibility, eye, 192f, 192f, EVERYWHERE).width());
 
         // Air above the surface completes a brick only once Sodium has reported every section as empty.
-        assertFalse(coverage.update(hidden, visibility, eye, 192f, 192f).isFullyInterior(4, 3, 0, 2));
+        assertFalse(coverage.update(hidden, visibility, eye, 192f, 192f, EVERYWHERE).isFullyInterior(4, 3, 0, 2));
         for (int x = 3; x <= 6; ++x)
             for (int z = -1; z <= 2; ++z) coverage.setEmpty(SectionPos.asLong(x, 4, z), true);
-        assertTrue(coverage.update(hidden, visibility, eye, 192f, 192f).isFullyInterior(4, 3, 0, 2));
+        assertTrue(coverage.update(hidden, visibility, eye, 192f, 192f, EVERYWHERE).isFullyInterior(4, 3, 0, 2));
         coverage.setEmpty(SectionPos.asLong(5, 4, 1), false);
-        assertFalse(coverage.update(hidden, visibility, eye, 192f, 192f).isFullyInterior(4, 3, 0, 2));
+        assertFalse(coverage.update(hidden, visibility, eye, 192f, 192f, EVERYWHERE).isFullyInterior(4, 3, 0, 2));
         hidden.add(SectionPos.asLong(5, 4, 1));
-        assertTrue(coverage.update(hidden, visibility, eye, 192f, 192f).isFullyInterior(4, 3, 0, 2));
+        assertTrue(coverage.update(hidden, visibility, eye, 192f, 192f, EVERYWHERE).isFullyInterior(4, 3, 0, 2));
 
         // Beyond that distance a column needs a section in view, and sections far above the eye never qualify.
         hidden.clear();
         hidden.add(SectionPos.asLong(11, 2, 0));
         hidden.add(SectionPos.asLong(11, 2, 1));
         hidden.add(SectionPos.asLong(2, 14, 0));
-        var ring = coverage.update(hidden, visibility, eye, 192f, 192f);
+        var ring = coverage.update(hidden, visibility, eye, 192f, 192f, EVERYWHERE);
         assertEquals(1, ring.flags()[(-ring.minZ()) * ring.width() + 11] & 1);
         assertEquals(0, ring.flags()[(1 - ring.minZ()) * ring.width() + 11]);
         assertEquals(3, ring.height());
@@ -669,19 +672,19 @@ class DistantTerrainTest {
                 coverage.setResident(SectionPos.asLong(x, 4, z), true);
             }
         }
-        var low = coverage.update(hidden, visibility, new Vec3(0, 159, 0), 192f, 0f);
+        var low = coverage.update(hidden, visibility, new Vec3(0, 159, 0), 192f, 0f, EVERYWHERE);
         assertFalse(low.isFullyInterior(0, -2, 0, 1));
-        var high = coverage.update(hidden, visibility, new Vec3(0, 160, 0), 192f, 0f);
+        var high = coverage.update(hidden, visibility, new Vec3(0, 160, 0), 192f, 0f, EVERYWHERE);
         assertTrue(high.isFullyInterior(0, -2, 0, 1));
         assertFalse(high.isFullyInterior(0, 4, 0, 1));
         for (int i = 0; i < visibility.capacity(); ++i) visibility.put(i, 1 << 4);
-        var visible = coverage.update(hidden, visibility, new Vec3(0, 160, 0), 192f, 0f);
+        var visible = coverage.update(hidden, visibility, new Vec3(0, 160, 0), 192f, 0f, EVERYWHERE);
         assertNotSame(high, visible);
         assertTrue(visible.isFullyInterior(0, 4, 0, 1));
         assertFalse(visible.isFullyInterior(0, 3, 0, 2));
         assertFalse(visible.isFullyInterior(0, -1, 0, 1));
         coverage.setResident(SectionPos.asLong(0, 4, 0), false);
-        var missing = coverage.update(hidden, visibility, new Vec3(0, 160, 0), 192f, 0f);
+        var missing = coverage.update(hidden, visibility, new Vec3(0, 160, 0), 192f, 0f, EVERYWHERE);
         assertFalse(missing.isFullyInterior(0, 4, 0, 1));
         assertTrue(missing.isFullyInterior(0, -2, 0, 1));
     }
@@ -695,26 +698,56 @@ class DistantTerrainTest {
         long right = SectionPos.asLong(1, 4, 0);
         bits.put(0, 1 << 4).put(1, 1 << 4);
         coverage.setResident(left, true);
-        var first = coverage.update(hidden, bits, eye, 192f, 0f);
+        var first = coverage.update(hidden, bits, eye, 192f, 0f, EVERYWHERE);
         assertEquals(0, first.minX());
-        assertSame(first, coverage.update(hidden, bits, new Vec3(8, 72, 8), 192f, 0f));
+        assertSame(first, coverage.update(hidden, bits, new Vec3(8, 72, 8), 192f, 0f, EVERYWHERE));
         coverage.setResident(left, false);
         coverage.setResident(right, true);
-        assertEquals(1, coverage.update(hidden, bits, eye, 192f, 0f).minX());
+        assertEquals(1, coverage.update(hidden, bits, eye, 192f, 0f, EVERYWHERE).minX());
         bits.put(1, 0);
-        assertEquals(0, coverage.update(hidden, bits, eye, 192f, 0f).flags()[0]);
+        assertEquals(0, coverage.update(hidden, bits, eye, 192f, 0f, EVERYWHERE).flags()[0]);
         coverage.setEmpty(left, true);
-        assertEquals(31, coverage.update(hidden, bits, eye, 192f, 0f).flags()[0]);
+        assertEquals(31, coverage.update(hidden, bits, eye, 192f, 0f, EVERYWHERE).flags()[0]);
         coverage.setEmpty(left, false);
         coverage.setEmpty(right, true);
-        assertEquals(1, coverage.update(hidden, bits, eye, 192f, 0f).minX());
+        assertEquals(1, coverage.update(hidden, bits, eye, 192f, 0f, EVERYWHERE).minX());
         coverage.clear();
-        assertEquals(0, coverage.update(hidden, bits, eye, 192f, 0f).flags()[0]);
+        assertEquals(0, coverage.update(hidden, bits, eye, 192f, 0f, EVERYWHERE).flags()[0]);
         hidden.add(left);
-        assertEquals(0, coverage.update(hidden, bits, eye, 192f, 192f).minX());
+        assertEquals(0, coverage.update(hidden, bits, eye, 192f, 192f, EVERYWHERE).minX());
         hidden.set(0, right);
-        assertEquals(1, coverage.update(hidden, bits, eye, 192f, 192f).minX());
+        assertEquals(1, coverage.update(hidden, bits, eye, 192f, 192f, EVERYWHERE).minX());
         assertEquals(0, bits.position());
+    }
+
+    @Test void coverageOutsideTheViewStaysUntilItIsSeenAgain() {
+        var coverage = new DistantProjection.Coverage();
+        var hidden = new LongArrayList();
+        var visibility = IntBuffer.allocate(64 * 64);
+        var eye = new Vec3(8, 72, 8);
+        int front = DistantProjection.visibilityIndex(0, -11), rear = DistantProjection.visibilityIndex(0, 11);
+        coverage.setResident(SectionPos.asLong(0, 4, -11), true);
+        coverage.setResident(SectionPos.asLong(0, 4, 11), true);
+        var forward = new Matrix4f().setPerspective((float) Math.toRadians(70), 16f / 9f, 12f, 16384f, true);
+        var back = new Matrix4f(forward).rotateY((float) Math.PI);
+        visibility.put(front, 1 << 4);
+        assertEquals(1, coverage.update(hidden, visibility, eye, 192f, 192f, forward).depth());
+        assertTrue(coverage.opened());
+
+        // Turning around brings the second section into view. The first one is no longer drawn but keeps its place.
+        visibility.put(front, 0).put(rear, 1 << 4);
+        var both = coverage.update(hidden, visibility, eye, 192f, 192f, back);
+        assertEquals(23, both.depth());
+        assertFalse(coverage.opened());
+        assertSame(both, coverage.update(hidden, visibility, eye, 192f, 192f, back));
+
+        // Seen again without being drawn, it leaves a hole. That has to show even if the visibility stays the same.
+        var gone = coverage.update(hidden, visibility, eye, 192f, 192f, forward);
+        assertEquals(11, gone.minZ());
+        assertTrue(coverage.opened());
+        coverage.setResident(SectionPos.asLong(0, 4, 11), false);
+        assertEquals(0, coverage.update(hidden, visibility, eye, 192f, 192f, forward).flags()[0]);
+        assertFalse(coverage.opened());
     }
 
     @Test void projectionReverseZDepthTransformAndSectionMask() {

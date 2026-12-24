@@ -13,16 +13,17 @@ struct Irradiance {
     Pipeline lampPipeline;
     std::array<Texture, 2> probes = {}, moments = {};
     Texture lamps;
-    uint activeIndex = 0, fieldVersion = 0, updates = 0, pendingPasses = 0, refineDelay = 0;
+    uint activeIndex = 0, fieldVersion = 0, updates = 0, pendingPasses = 0;
+    double rested = 0; // when the lamps will have rested for long enough
     bool hasHistory = false, hadLights = false;
     simd_float4 prevOrigin = {};
     simd_float3 sun = {};
     float daylight = 0, moonlight = 0;
-    LocalLights previous = {};
+    LocalLights previous = {}, bounced = {}; // the lamps of the last visibility and of the last probes
 
-    void configure(bool diffuse, bool local) {
+    void configure(Compilation &pipelines, bool diffuse, bool local) {
         if (diffuse) {
-            lighting = computePipeline(@"probeLight", nil, @[shader(@"lightFoliage")]);
+            pipelines.add(lighting, computeDescriptor(@"probeLight", nil, @[shader(@"lightFoliage")]));
             for (uint index = 0; index < 2; ++index) {
                 probes[index] = computeImage(MTLPixelFormatRGBA16Float, count * count * tile, count * tile);
                 moments[index] = computeImage(MTLPixelFormatRG16Float, count * count * tile, count * tile);
@@ -36,7 +37,7 @@ struct Irradiance {
         if (local) {
             auto desc = screenDescriptor(shader(@"probeLamp"), MTLPixelFormatRGBA8Unorm);
             desc.fragmentStaticLinkingDescriptor.functionDescriptors = @[shader(@"lightFoliage")];
-            lampPipeline = renderPipeline(desc);
+            pipelines.add(lampPipeline, desc);
         }
     }
 
@@ -44,7 +45,8 @@ struct Irradiance {
     Texture activeMoments() const { return moments[activeIndex]; }
 
     void prepare(Command command, const Scene &scene, const View &view, const LightField &field, const Lighting &light,
-                 Texture shadows, bool shadowReady, Texture lightmap, id<MTLIntersectionFunctionTable> localTable, const LocalLights &sources) {
+                 Texture shadows, bool shadowReady, Texture lightmap, id<MTLIntersectionFunctionTable> localTable, const LocalLights &sources,
+                 double now) {
         bool changed = fieldVersion != field.revisions;
         auto lights = field.reaching(sources);
         bool move = lights.movedFrom(previous, 0.1f);
@@ -64,19 +66,22 @@ struct Irradiance {
         }
         fieldVersion = field.revisions;
         if (!lighting || !field.cells) return;
-        bool lampChange = move && (sources.count || hadLights);
+        // The probes hold what lamps light up by way of two surfaces. That changes little within a fraction of a block.
+        bool lit = sources.count || hadLights, lampChange = lit && lights.movedFrom(bounced, 0.3f);
         bool lightChange = simd_distance(sun, light.sun.xyz) >= 0.01f || std::abs(daylight - light.sunlight.w) >= 0.02f ||
                            std::abs(moonlight - light.moonlight.w) >= 0.02f;
+        if (move && lit) {
+            pendingPasses = std::max(pendingPasses, 2u);
+            rested = gradual ? now + 0.05 : 0;
+        }
         if (changed || lightChange || lampChange) {
             // Update the first bounce now. If the lamp keeps moving, spend
             // the other two passes refining its new position once it stops.
             pendingPasses = 3;
-            refineDelay = gradual && !changed && !lightChange ? 5 : 0;
-        } else if (refineDelay) {
-            --refineDelay;
+        } else if (!pendingPasses || now < rested) {
             return;
         }
-        if (!pendingPasses) return;
+        bounced = lights;
         sun = light.sun.xyz;
         daylight = light.sunlight.w;
         moonlight = light.moonlight.w;

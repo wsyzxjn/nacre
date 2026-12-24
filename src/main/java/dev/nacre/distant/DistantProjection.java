@@ -63,18 +63,22 @@ public final class DistantProjection {
         private final LongSet empty = new LongOpenHashSet();
         private final LongArrayList lastHidden = new LongArrayList();
         private final IntBuffer lastVisibility = IntBuffer.allocate(64 * 64);
+        private final Matrix4f lastClip = new Matrix4f();
         private Vec3 lastEye;
         private float lastRange, lastReach;
         private LongArrayList previous = new LongArrayList();
         private LongArrayList current = new LongArrayList();
+        private FrustumIntersection view;
         private SectionMask mask;
+        private boolean airChanged, opened;
+        private int kept;
 
         public void setResident(long key, boolean present) {
             if (present ? resident.add(key) : resident.remove(key)) lastEye = null;
         }
 
         public void setEmpty(long key, boolean air) {
-            if (air ? empty.add(key) : empty.remove(key)) mask = null;
+            if (air ? empty.add(key) : empty.remove(key)) airChanged = true;
         }
 
         public void clear() {
@@ -85,16 +89,22 @@ public final class DistantProjection {
 
         /**
          * Collects the sections near terrain accounts for. An uploaded section that is not drawn is merely hidden when
-         * its column is well inside Sodium's search distance or has another section in view.
+         * its column is well inside Sodium's search distance or has another section in view. Outside the view there is
+         * no telling, so a section stays as it was.
          *
          * @param hidden sections without a mesh because Sodium's search never reached them
+         * @param clip the camera-relative view as for {@link #frustum}
          */
-        public SectionMask update(LongArrayList hidden, IntBuffer visibility, Vec3 eye, float range, float reach) {
+        public SectionMask update(LongArrayList hidden, IntBuffer visibility, Vec3 eye, float range, float reach, Matrix4fc clip) {
             // Sodium finalizes its render lists even when it did not update them.
             // Both input buffers are filled in place, so compare their contents.
-            if (mask != null && eye.equals(lastEye) && range == lastRange && reach == lastReach
+            if (mask != null && !airChanged && eye.equals(lastEye) && range == lastRange && reach == lastReach
+                    && (kept == 0 || lastClip.equals(clip))
                     && lastVisibility.equals(visibility) && lastHidden.equals(hidden)) return mask;
             lastEye = eye;
+            lastClip.set(clip);
+            view = null;
+            kept = 0;
             lastRange = range;
             lastReach = reach;
             lastVisibility.put(0, visibility, 0, lastVisibility.capacity());
@@ -107,27 +117,52 @@ public final class DistantProjection {
                 long key = sections.nextLong();
                 int column = SectionPos.x(key), row = SectionPos.z(key), height = SectionPos.y(key);
                 int bits = visibility.get(visibilityIndex(column, row));
-                if ((bits & (1 << (height & 31))) != 0 || eye.y - height * 16 >= range || settled(key, bits, eye, inner))
-                    current.add(key);
+                if ((bits & (1 << (height & 31))) != 0 || eye.y - height * 16 >= range || settled(key, bits, eye, inner)
+                        || stays(key)) current.add(key);
             }
             var unreached = hidden.iterator();
             while (unreached.hasNext()) {
                 long key = unreached.nextLong();
-                if (settled(key, visibility.get(visibilityIndex(SectionPos.x(key), SectionPos.z(key))), eye, inner))
-                    current.add(key);
+                if (settled(key, visibility.get(visibilityIndex(SectionPos.x(key), SectionPos.z(key))), eye, inner)
+                        || stays(key)) current.add(key);
             }
-            if (mask == null || !current.equals(previous)) {
+            if (mask == null || airChanged || !current.equals(previous)) {
                 // Empty sections are independent of the camera. Append them
                 // only for a rebuild, outside the per-frame comparison.
                 int count = current.size();
                 current.addAll(empty);
+                opened = mask == null;
                 mask = buildSectionMask(current);
+                airChanged = false;
                 current.size(count);
+                for (int i = 0; !opened && i < previous.size(); ++i) {
+                    long key = previous.getLong(i);
+                    opened = !mask.covers(key) && inView(key);
+                }
                 LongArrayList swap = previous;
                 previous = current;
                 current = swap;
             }
             return mask;
+        }
+
+        /** Whether the last mask lacks a section in view that the one before had. */
+        public boolean opened() {
+            return opened;
+        }
+
+        private boolean stays(long key) {
+            if (mask == null || !mask.covers(key) || inView(key)) return false;
+            ++kept;
+            return true;
+        }
+
+        private boolean inView(long key) {
+            if (view == null) view = frustum(lastClip, 1f, 1f);
+            float x = (float) (SectionPos.x(key) * 16.0 - lastEye.x);
+            float y = (float) (SectionPos.y(key) * 16.0 - lastEye.y);
+            float z = (float) (SectionPos.z(key) * 16.0 - lastEye.z);
+            return view.testAab(x, y, z, x + 16f, y + 16f, z + 16f);
         }
 
         private static boolean settled(long key, int columnBits, Vec3 eye, double inner) {
@@ -144,6 +179,11 @@ public final class DistantProjection {
 
     // Each texture row is one horizontal strip of a single section height, ordered by Y then Z.
     public record SectionMask(int minX, int minY, int minZ, int width, int height, int depth, byte[] flags) {
+        boolean covers(long key) {
+            int x = SectionPos.x(key) - minX, y = SectionPos.y(key) - minY, z = SectionPos.z(key) - minZ;
+            return x >= 0 && y >= 0 && z >= 0 && x < width && y < height && z < depth && flags[(y * depth + z) * width + x] != 0;
+        }
+
         public boolean isFullyInterior(int x, int y, int z, int size) {
             int x0 = x - minX, y0 = y - minY, z0 = z - minZ;
             if (x0 < 0 || y0 < 0 || z0 < 0 || x0 + size > width || y0 + size > height || z0 + size > depth)

@@ -169,6 +169,7 @@ struct Flight {
 
     void image(Texture texture) {
         if (!texture) return;
+        if (texture.storageMode == MTLStorageModeMemoryless) return keep(texture);
         auto root = backing(texture);
         use(root);
         if (identity(root) != identity(texture)) keep(texture);
@@ -201,16 +202,29 @@ struct Flight {
     }
 };
 
-// Track dependencies by the allocation behind the view. Each encoder accumulates waits
-// independently for vertex, mesh, dispatch, blit and fragment work.
+// Track dependencies by the allocation behind the view. A queue barrier holds back the given stages of
+// its own encoder and of every later one, so two stages need another only after newer work.
 class Dependencies {
+    static constexpr size_t stageCount = 10;
+    // Encoders are numbered across frames. Work inside the current one is ordered by its own barriers.
+    struct Use {
+        uint64_t last{}, before{};
+        void mark(uint64_t encoder) { if (last != encoder) before = std::exchange(last, encoder); }
+        uint64_t prior(uint64_t encoder) const { return last == encoder ? before : last; }
+    };
     struct Access {
-        uint64_t lastFrame{}, encoder{};
-        MTLStages readers{}, writers{}, reading{}, writing{};
+        uint64_t lastFrame{};
+        std::array<Use, stageCount> reads, writes;
     };
     std::unordered_map<void*, Access> uses;
-    std::array<MTLStages, 64> waited{};
+    std::array<std::array<uint64_t, stageCount>, stageCount> covered{}; // by consumer, then producer
     uint64_t frame{}, encoderId{};
+
+    // MTLStages uses bits 0-4 and 26-30.
+    static constexpr MTLStages stage(size_t index) { return MTLStages(1ull << (index < 5 ? index : index + 21)); }
+    template<class Visit> static void each(MTLStages stages, Visit visit) {
+        for (size_t index = 0; index < stageCount; ++index) if (stages & stage(index)) visit(index);
+    }
 
 public:
     void start(uint64_t serial, uint64_t done) {
@@ -220,30 +234,37 @@ public:
 
     void reset() { uses.clear(); }
 
-    void begin() {
-        ++encoderId;
-        waited.fill(MTLStages(0));
+    void begin() { ++encoderId; }
+
+    // Lets the given stages of all later encoders wait for the work so far. A vertex stage that waits for
+    // earlier copies with a consumer barrier also waits for the whole last frame, including its fragments.
+    void publish(id<MTL4CommandEncoder> encoder, MTLStages producers, MTLStages consumers) {
+        [encoder barrierAfterStages:producers beforeQueueStages:consumers visibilityOptions:MTL4VisibilityOptionDevice];
+        each(consumers, [&](size_t consumer) {
+            each(producers, [&](size_t producer) { covered[consumer][producer] = encoderId + 1; });
+        });
     }
 
     void access(id<MTL4CommandEncoder> encoder, id<MTLResource> object, MTLStages stages, bool read, bool write) {
         if (!object) return;
-        auto& h = uses[identity(object)];
-        if (h.encoder != encoderId) {
-            h.readers |= std::exchange(h.reading, MTLStages(0));
-            h.writers |= std::exchange(h.writing, MTLStages(0));
-            h.encoder = encoderId;
-        }
-        h.lastFrame = frame;
-        MTLStages after = write ? (h.readers | h.writers) : h.writers;
-        MTLStages missing = MTLStages(0);
-        for (uint64_t mask = stages; after && mask; mask &= mask - 1) {
-            auto& seen = waited[std::countr_zero(mask)];
-            missing |= after & ~seen;
-            seen |= after;
-        }
-        if (missing) [encoder barrierAfterQueueStages:missing beforeStages:stages visibilityOptions:MTL4VisibilityOptionDevice];
-        if (read) h.reading |= stages;
-        if (write) h.writing |= stages;
+        auto& item = uses[identity(object)];
+        item.lastFrame = frame;
+        each(stages, [&](size_t consumer) {
+            MTLStages missing = MTLStages(0);
+            for (size_t producer = 0; producer < stageCount; ++producer) {
+                uint64_t last = item.writes[producer].prior(encoderId);
+                if (write) last = std::max(last, item.reads[producer].prior(encoderId));
+                if (!last || last < covered[consumer][producer]) continue;
+                covered[consumer][producer] = encoderId;
+                missing |= stage(producer);
+            }
+            if (missing) [encoder barrierAfterQueueStages:missing beforeStages:stage(consumer)
+                                       visibilityOptions:MTL4VisibilityOptionDevice];
+        });
+        each(stages, [&](size_t index) {
+            if (read) item.reads[index].mark(encoderId);
+            if (write) item.writes[index].mark(encoderId);
+        });
     }
 };
 
@@ -251,6 +272,16 @@ struct GPUStatus {
     std::atomic<uint64_t> ns{};
     std::mutex lock;
     NSString* failure;
+    std::set<uint64_t> early; // submissions that ended before an older one, such as mere copies
+
+    // The queue could signal the timeline by itself, but then the fragments of the next frame start some 80 µs late.
+    void finish(id<MTLSharedEvent> timeline, uint64_t serial) {
+        std::lock_guard guard(lock);
+        early.insert(serial);
+        uint64_t done = timeline.signaledValue;
+        while (early.erase(done + 1)) ++done;
+        timeline.signaledValue = done;
+    }
 
     void fail(NSString* message) {
         std::lock_guard guard(lock);

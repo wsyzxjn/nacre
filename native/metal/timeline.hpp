@@ -77,21 +77,22 @@ uint64_t Engine::submit() {
     flight.finish();
     auto report = status;
     auto stamps = std::move(queries);
+    auto event = timeline;
+    uint64_t submitted = serial++;
     auto options = [MTL4CommitOptions new];
     [options addFeedbackHandler:^(id<MTL4CommitFeedback> result) {
         @autoreleasepool {
             if (result.error) report->fail(result.error.localizedDescription);
             double begin = result.GPUStartTime, end = result.GPUEndTime;
             if (end > begin) report->ns.fetch_add(uint64_t((end - begin) * 1e9));
+            report->finish(event, submitted);
             if (stamps) stamps->resolve(begin, end);
         }
     }];
     Command list[] = {flight.commands};
     [queue commit:list count:1 options:options];
-    [queue signalEvent:timeline value:serial];
     if (auto present = std::exchange(onCommit, {})) present();
     active = nullptr;
-    uint64_t submitted = serial++;
     if (submitted >= slots.size()) {
         require(wait(submitted - slots.size() + 1, 5000000000LL), "GPU missed the submission deadline");
     }

@@ -114,6 +114,7 @@ static State fullscreen(NSString* fragment, MTLPixelFormat format, MTLColorWrite
     pipeline.fragmentFunctionDescriptor = gpu->shaders.function(fragment);
     pipeline.colorAttachments[0].pixelFormat = format;
     pipeline.colorAttachments[0].writeMask = mask;
+    pipeline.colorAttachmentMappingState = MTL4LogicalToPhysicalColorAttachmentMappingStateInherited;
     return gpu->shaders.graphics(pipeline);
 }
 }
@@ -156,6 +157,8 @@ jlong ENTRY(graphics)(JNIEnv* env, jclass, jstring label, jlong vertex, jlong fr
         desc.vertexFunctionDescriptor = get<MTL4FunctionDescriptor*>(vertex);
         desc.fragmentFunctionDescriptor = get<MTL4FunctionDescriptor*>(fragment);
         configureTargets(desc, fields);
+        // Lets it draw in a pass that a backdrop has given another attachment.
+        desc.colorAttachmentMappingState = MTL4LogicalToPhysicalColorAttachmentMappingStateInherited;
         return own(gpu->shaders.graphics(desc));
     });
 }

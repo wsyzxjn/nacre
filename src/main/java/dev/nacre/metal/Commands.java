@@ -78,19 +78,19 @@ final class Commands implements CommandEncoderBackend {
     @Override
     public void clearColorTexture(GpuTexture target, Vector4fc rgba) {
         outside();
-        Bridge.clear(((Image)target).write(true), 1, rgba.x(), rgba.y(), rgba.z(), rgba.w(), 0, 0);
+        ((Image)target).clearColor(rgba);
     }
 
     @Override
     public void clearDepthTexture(GpuTexture target, double value) {
         outside();
-        Bridge.clear(((Image)target).handle(), 2, 0, 0, 0, 0, value, 0);
+        ((Image)target).clearDepth(value);
     }
 
     @Override
     public void clearStencilTexture(GpuTexture target, byte value) {
         outside();
-        Bridge.clear(((Image)target).handle(), 4, 0, 0, 0, 0, 0, Byte.toUnsignedInt(value));
+        ((Image)target).clearStencil(Byte.toUnsignedInt(value));
     }
 
     @Override

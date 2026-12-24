@@ -63,6 +63,63 @@ static constexpr uint rayLight(uint packed, bool translucent) {
 static_assert(rayLight(0xffabcdefu, false) == rayLight(0x00abcdefu, false));
 static_assert(rayLight(0xfeabcdefu, true) == 0x01abcdefu);
 
+// The still surface of water, a square for every block and one more seen from below. Squares side by side with the same
+// color and light become a single one, as triangles of a few pixels cost far more than their area.
+struct StillWater {
+    vector<PackedVertex> quads;
+    uint above = 0; // quads that face up come first
+
+    static bool facesUp(const PackedVertex *quad) {
+        auto place = [&](uint corner) { return simd_int2{int(quad[corner].high & 1023u), int((quad[corner].high >> 20) & 1023u)}; };
+        auto first = place(1) - place(0), second = place(2) - place(0);
+        return first.y * second.x > first.x * second.y;
+    }
+
+    explicit StillWater(Quads source) {
+        constexpr uint block = 32u; // in steps of the upper ten bits
+        for (bool up : {true, false}) {
+            std::array<const PackedVertex *, 256> cells = {};
+            auto same = [](const PackedVertex &a, const PackedVertex &b) { return a.tint == b.tint && a.light == b.light; };
+            for (size_t first = 0; first < source.size(); first += 4) {
+                auto quad = &source[first];
+                if (facesUp(quad) != up) continue;
+                simd_uint2 low = 1023u, high = 0u;
+                bool even = true;
+                for (uint corner = 0; corner < 4; ++corner) {
+                    simd_uint2 place = {quad[corner].high & 1023u, (quad[corner].high >> 20) & 1023u};
+                    low = simd_min(low, place);
+                    high = simd_max(high, place);
+                    even &= !(quad[corner].low & 0x3ff003ffu) && same(quad[corner], quad[0]);
+                }
+                simd_uint2 cell = low / block - 8u;
+                if (even && simd_all(high - low == block) && simd_all(low % block == 0u) && simd_all(cell < 16u) && !cells[cell.x + 16 * cell.y])
+                    cells[cell.x + 16 * cell.y] = quad;
+                else quads.insert(quads.end(), quad, quad + 4);
+            }
+            for (uint row = 0; row < 16; ++row) for (uint column = 0; column < 16; ++column) {
+                auto quad = cells[column + 16 * row];
+                if (!quad) continue;
+                auto joins = [&](uint x, uint z) { auto next = cells[x + 16 * z]; return next && same(*next, *quad); };
+                uint width = 1, depth = 1;
+                while (column + width < 16 && joins(column + width, row)) ++width;
+                auto wide = [&](uint z) {
+                    for (uint x = column; x < column + width; ++x) if (!joins(x, z)) return false;
+                    return true;
+                };
+                while (row + depth < 16 && wide(row + depth)) ++depth;
+                for (uint z = row; z < row + depth; ++z) std::fill_n(&cells[column + 16 * z], width, nullptr);
+                for (uint corner = 0; corner < 4; ++corner) {
+                    auto vertex = quad[corner];
+                    if ((vertex.high & 1023u) != (column + 8) * block) vertex.high += (width - 1) * block;
+                    if (((vertex.high >> 20) & 1023u) != (row + 8) * block) vertex.high += (depth - 1) * block << 20;
+                    quads.push_back(vertex);
+                }
+            }
+            if (up) above = uint(quads.size() / 4);
+        }
+    }
+};
+
 using BatchLayers = std::array<vector<uint64_t>, 2>;
 using SectionVisibility = std::array<uint, 64 * 64>;
 
@@ -115,13 +172,21 @@ struct RawMesh {
     }
 
     void prepareRaster(const Origin &origin, std::span<const uint8_t> bytes) {
-        size_t capacity = batchCount(layers[2].size());
+        waterOnly = water(layers[2]);
+        constexpr uint heightBits = 1023u << 10;
+        bool still = waterOnly && std::all_of(layers[2].begin(), layers[2].end(), [&](const auto &vertex) {
+            return !(((vertex.high ^ layers[2][0].high) | (vertex.low ^ layers[2][0].low)) & heightBits);
+        });
+        StillWater surface(still ? layers[2] : Quads{});
+        size_t capacity = batchCount(layers[2].size()) + 2, extra = surface.quads.size() * sizeof(PackedVertex);
         for (auto &layer : segments)
             for (auto range : layer) capacity += batchCount(range.vertices);
-        owner = allocate(bytes.size() + capacity * sizeof(RasterBatch), true);
-        memcpy(owner.contents, bytes.data(), bytes.size());
-        raster = owner.gpuAddress + bytes.size();
-        auto batches = reinterpret_cast<RasterBatch *>(static_cast<uint8_t *>(owner.contents) + bytes.size()), output = batches;
+        owner = allocate(bytes.size() + extra + capacity * sizeof(RasterBatch), true);
+        auto contents = static_cast<uint8_t *>(owner.contents);
+        memcpy(contents, bytes.data(), bytes.size());
+        memcpy(contents + bytes.size(), surface.quads.data(), extra);
+        raster = owner.gpuAddress + bytes.size() + extra;
+        auto batches = reinterpret_cast<RasterBatch *>(contents + bytes.size() + extra), output = batches;
         auto cursor = static_cast<const PackedVertex *>(owner.contents);
         uint64_t address = owner.gpuAddress;
         for (uint layer = 0; layer < layers.size(); ++layer) {
@@ -135,14 +200,16 @@ struct RawMesh {
                 output = emitBatches(output, origin, range.facing, quads, first, end, address);
                 first = end;
             };
-            if (layer == 2) {
-                waterOnly = water(quads);
-                constexpr uint heightBits = 1023u << 10;
-                bool flatWater = waterOnly && std::all_of(quads.begin(), quads.end(), [&](const auto &vertex) {
-                    return !(((vertex.high ^ quads[0].high) | (vertex.low ^ quads[0].low)) & heightBits);
-                });
+            if (layer == 2 && still) {
+                // One faces up and the other down, so the camera sees only one of them.
+                auto place = owner.gpuAddress + bytes.size();
+                uint count = uint(surface.quads.size() / 4);
+                output = emitBatches(output, origin, 1, surface.quads, 0, surface.above, place);
+                output = emitBatches(output, origin, 4, surface.quads, surface.above, count, place);
+                first = uint(quads.size() / 4);
+            } else if (layer == 2) {
                 size_t quadCount = quads.size() / 4;
-                if (!flatWater && quadCount > 1) {
+                if (quadCount > 1) {
                     quadCenters.resize(quadCount);
                     for (size_t quadIndex = 0; quadIndex < quadCount; ++quadIndex) {
                         simd_float3 sum = {};
@@ -454,7 +521,12 @@ struct Stream {
             std::stable_sort(front.begin(), front.end(), [](const auto &a, const auto &b) {
                 return a.distance < b.distance;
             });
-            for (const auto &section : front) section.mesh->appendBatches(visibleBatches);
+            scene.reaches.clear();
+            scene.reachEye = eye;
+            for (const auto &section : front) {
+                scene.reaches.push_back({std::sqrt(section.distance), {uint(visibleBatches[0].size()), uint(visibleBatches[1].size())}});
+                section.mesh->appendBatches(visibleBatches);
+            }
             for (uint layer = 0; layer < visibleBatches.size(); ++layer) {
                 const auto &list = visibleBatches[layer];
                 scene.batches[layer] = list.empty() ? nil : upload(list);
@@ -536,7 +608,10 @@ struct Stream {
                 top |= mesh.structure != nil;
                 mesh.active = false;
             }
-            if (erased || boxDistance(scene.place(origin), forecast) > radius * radius) meshes.erase(entry);
+            // One section beyond the range stays built, as the camera may turn back.
+            constexpr float limit = radius + 16.f;
+            auto place = scene.place(origin);
+            if (erased || std::min(boxDistance(place, center), boxDistance(place, forecast)) > limit * limit) meshes.erase(entry);
         };
         auto visit = [&](const Origin &origin, RawMesh &source) {
             auto corner = scene.place(origin);

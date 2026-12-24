@@ -17,6 +17,8 @@ final class Bindings {
     final Slot[] slots;
     final long mask;
     final int records;
+    /** Slots read by the vertex stage. */
+    long vertex;
 
     Bindings(List<Uniform> uniforms) {
         slots = new Slot[uniforms.size()];
