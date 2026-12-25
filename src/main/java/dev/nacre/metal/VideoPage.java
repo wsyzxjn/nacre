@@ -27,7 +27,7 @@ public final class VideoPage implements ConfigEntryPoint {
                 .setScreenConsumer(VisualScreen::open);
         var page = ui.createOptionPage().setName(label("page"))
                 .addOptionGroup(ui.createOptionGroup().setName(text("nacre.visual.heading")).addOption(visual))
-                .addOptionGroup(terrain(ui)).addOptionGroup(resolution(ui))
+                .addOptionGroup(resolution(ui))
                 .addOptionGroup(ui.createOptionGroup().setName(label("performance"))
                         .addOption(toggle(ui,"generation_fps_cap", Toggle.GENERATION))
                         .addOption(toggle(ui,"battery_saver", Toggle.SAVER))
@@ -35,7 +35,8 @@ public final class VideoPage implements ConfigEntryPoint {
                         .addOption(toggle(ui,"smooth_frame_pacing", Toggle.PACING)))
                 .addOptionGroup(ui.createOptionGroup().setName(label("experimental"))
                         .addOption(toggle(ui,"high_refresh_boost",Toggle.BOOST)
-                            .setEnabledProvider(s -> !Pacing.forced() && Pacing.boostCapable(), ConfigState.UPDATE_ON_REBUILD)));
+                            .setEnabledProvider(s -> !Pacing.forced() && Pacing.boostCapable(), ConfigState.UPDATE_ON_REBUILD)))
+                .addOptionGroup(terrain(ui));
         ui.registerOwnModOptions().setName("Nacre Metal").formatVersion(v -> v.split("\\+",2)[0]).addPage(page);
     }
 

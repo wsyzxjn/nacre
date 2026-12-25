@@ -29,7 +29,7 @@ public final class DistantConfig {
     }
 
     public record Values(boolean enabled, int renderDistance, Detail detail, boolean halfResolution, boolean autoImport) {
-        public static final Values DEFAULT = new Values(true, 128, Detail.BALANCED, true, true);
+        public static final Values DEFAULT = new Values(false, 128, Detail.BALANCED, true, true);
 
         public Values {
             renderDistance = clampDistance(renderDistance);

@@ -77,6 +77,8 @@ class DistantTerrainTest {
     }
 
     @Test void configClampingAndAtomicPersistence(@TempDir Path dir) throws Exception {
+        assertFalse(DistantConfig.Values.DEFAULT.enabled());
+        assertFalse(DistantConfig.read(dir.resolve("missing.json")).enabled());
         assertEquals(DistantConfig.MIN_DISTANCE, DistantConfig.Values.clampDistance(4));
         assertEquals(DistantConfig.MAX_DISTANCE, DistantConfig.Values.clampDistance(999));
         assertEquals(128, DistantConfig.Values.clampDistance(127));
