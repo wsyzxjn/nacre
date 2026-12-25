@@ -6,11 +6,15 @@ import java.util.HashSet;
 import java.util.Map;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.EmptyBlockGetter;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
+import net.minecraft.world.level.block.state.properties.SlabType;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -91,17 +95,47 @@ class LightVolumeTest {
     }
 
     @Test void movingAcrossTheOriginDoesNotAliasActiveSections() {
+        int span = LightVolume.SPAN, layers = LightVolume.LAYERS;
         for (int origin = -8; origin < 8; origin++) {
             var slots = new HashSet<Integer>();
-            for (int column = origin; column < origin + 3; column++)
-                for (int layer = -1; layer <= 1; layer++)
-                    for (int row = -origin; row < 3 - origin; row++) {
+            for (int column = origin; column < origin + span; column++)
+                for (int layer = origin; layer < origin + layers; layer++)
+                    for (int row = -origin; row < span - origin; row++) {
                         int slot = LightVolume.slot(column, layer, row);
-                        assertTrue(slot >= 0 && slot < 27);
+                        assertTrue(slot >= 0 && slot < span * layers * span);
                         assertTrue(slots.add(slot));
-                        assertEquals(slot, LightVolume.slot(column + 3, layer - 3, row + 6));
+                        assertEquals(slot, LightVolume.slot(column + span, layer - layers, row + 2 * span));
                     }
         }
+    }
+
+    @Test void theEyeStaysCloseToTheMiddle() {
+        for (int span : new int[]{LightVolume.SPAN, LightVolume.LAYERS}) {
+            int low = LightVolume.follow(0, span, -300.5, true), moves = 0;
+            for (double eye = -300.5; eye < 300; eye += 0.25) {
+                int next = LightVolume.follow(low, span, eye, false);
+                if (next != low) moves++;
+                low = next;
+                assertTrue(Math.abs(eye - (low * 16 + span * 8)) <= 9);
+                // Turning back at once does not move it again.
+                assertEquals(low, LightVolume.follow(low, span, eye - 0.5, false));
+            }
+            assertEquals(38, moves, 1);
+        }
+    }
+
+    @Test void slabsAndStairsHoldBackLightWithTheirFullFaces() {
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+        var slab = Blocks.OAK_SLAB.defaultBlockState();
+        int up = 1 << 2, down = 1 << 3, south = 1 << 4, north = 1 << 5;
+        assertEquals(down, LightVolume.sealedFaces(slab.setValue(BlockStateProperties.SLAB_TYPE, SlabType.BOTTOM)));
+        assertEquals(up, LightVolume.sealedFaces(slab.setValue(BlockStateProperties.SLAB_TYPE, SlabType.TOP)));
+        var stairs = Blocks.OAK_STAIRS.defaultBlockState();
+        assertEquals(down | north, LightVolume.sealedFaces(stairs.setValue(BlockStateProperties.HORIZONTAL_FACING, Direction.NORTH)));
+        assertEquals(down | south, LightVolume.sealedFaces(stairs.setValue(BlockStateProperties.HORIZONTAL_FACING, Direction.SOUTH)));
+        for (var open : new Block[]{Blocks.AIR, Blocks.OAK_FENCE, Blocks.IRON_BARS, Blocks.SHORT_GRASS, Blocks.OAK_DOOR})
+            assertEquals(0, LightVolume.sealedFaces(open.defaultBlockState()));
     }
 
     @Test void lampColorAndTypeHaveDistinctChannels() {

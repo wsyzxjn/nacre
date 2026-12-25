@@ -1005,13 +1005,31 @@ inline bool obstructed(ray path, instance_acceleration_structure scene, Table ta
     return tracer.intersect(path, scene, 255, table).type != intersection_type::none;
 }
 
+// The volume of blocks around the camera, and the part in its middle that has probes and moving lamps.
+constant int coreSide = 48;
+constant int3 fieldSize = int3(160, 96, 160), coreInset = (fieldSize - coreSide) / 2;
+
+// The volume wraps around, so that only what comes into reach is new when it moves on. This is where it keeps a cell.
+inline uint3 fieldPlace(int3 cell) {
+    return uint3((cell % fieldSize + fieldSize) % fieldSize);
+}
+
+// Whether there is a volume, and a place counted from its first cell lies in it.
+inline bool insideField(float3 place, float4 origin) {
+    return origin.w > 0.f && all(place >= 0.f) && all(place < float3(fieldSize));
+}
+
+inline uint cellType(half4 cell) {
+    return uint(round(cell.w * 255.h));
+}
+
 inline float3 throughMedia(float3 point, float3 direction, float range, constant Environment &light,
                            texture3d<half, access::read> cells, bool water) {
     bool submerged = water && (light.surface.z & Field::water) && min(point.y, point.y + range * direction.y) < light.waterLevel;
     if (!submerged && !(light.surface.z & Field::glass)) return 1.f;
     float3 start = point - light.fieldOrigin.xyz;
     float3 low = submerged ? float3(0.f) : light.glassLow;
-    float3 high = submerged ? float3(light.fieldOrigin.w) : light.glassHigh;
+    float3 high = submerged ? float3(fieldSize) : light.glassHigh;
     float3 stride = 1.f / max(abs(direction), 1.e-6f);
     bool3 forward = direction >= 0.f;
     float3 inverse = select(-stride, stride, forward);
@@ -1024,8 +1042,9 @@ inline float3 throughMedia(float3 point, float3 direction, float range, constant
     int3 step = select(int3(-1), int3(1), forward);
     float3 next = (float3(cell) + select(float3(0), float3(1), forward) - start) * inverse;
     float3 opticalDepth = 0.f;
-    for (uint left = 3u * cells.get_width(); left && all(uint3(cell) < cells.get_width()); --left) {
-        half4 sample = cells.read(uint3(cell));
+    int3 origin = int3(light.fieldOrigin.xyz);
+    for (int left = fieldSize.x + fieldSize.y + fieldSize.z; left && all(cell >= 0) && all(cell < fieldSize); --left) {
+        half4 sample = cells.read(fieldPlace(origin + cell));
         uint kind = uint(round(sample.w * 255.h));
         float exit = min(next.x, min(next.y, next.z));
         float thickness = min(range, exit) - distance;
@@ -1103,13 +1122,15 @@ inline float localLevel(float3 delta, float range) {
 
 // A smooth-lit face interpolates corner samples half a cell to
 // either side, even directly below the centre of a light.
-inline float faceLevel(LocalSource source, float3 point, float3 normal) {
+// A normal with the relief of a texture does not tell which side of the face the light is on. Then the ray decides, because
+// it meets the face itself if the light is behind that.
+inline float faceLevel(LocalSource source, float3 point, float3 normal, bool uneven) {
     float3 delta = source.position.xyz - point;
     float3 gap = max(abs(delta - normal * 0.47f), 0.5f * (1.f - abs(normal)));
-    return dot(normal, delta) > 0.f ? localLevel(gap, source.position.w) : 0.f;
+    return uneven || dot(normal, delta) > 0.f ? localLevel(gap, source.position.w) : 0.f;
 }
 
-inline float3 directLights(float3 point, float3 normal, float2 pixel, constant LocalLights &lights,
+inline float3 directLights(float3 point, float3 normal, bool uneven, float2 pixel, constant LocalLights &lights,
                            instance_acceleration_structure scene, Table table, constant Environment &light,
                            texture3d<half, access::read> cells, bool soften, bool filter, float3 eye,
                            primitive_acceleration_structure actors, ModelTable actorTable, bool shadowActors) {
@@ -1120,14 +1141,14 @@ inline float3 directLights(float3 point, float3 normal, float2 pixel, constant L
     float most = 0.f;
     for (uint index = 0; lights.count > 1 && index < lights.count; ++index) {
         LocalSource source = lights.sources[index];
-        float share = quad_sum(faceLevel(source, point, normal)) * dot(source.color.rgb, float3(1.f));
+        float share = quad_sum(faceLevel(source, point, normal, uneven)) * dot(source.color.rgb, float3(1.f));
         if (share <= most) continue;
         most = share;
         brightest = index;
     }
     for (uint turn = 0; turn < lights.count; ++turn) {
         LocalSource source = lights.sources[turn == 0 ? brightest : turn <= brightest ? turn - 1 : turn];
-        float level = faceLevel(source, point, normal);
+        float level = faceLevel(source, point, normal, uneven);
         if (level <= 0.f || quad_all(all(source.color.rgb * level <= illumination))) continue;
         float3 delta = source.position.xyz - point;
         float distance = length(delta);
@@ -1172,28 +1193,106 @@ inline half brightest(half3 color) {
 
 constant int3 neighborCells[6] = {int3(1, 0, 0), int3(-1, 0, 0), int3(0, 1, 0), int3(0, -1, 0), int3(0, 0, 1), int3(0, 0, -1)};
 
+// Whether a slab, a staircase or the like seals that face of a cell.
+inline bool sealed(half4 cell, uint face) {
+    return (cellType(cell) & 31u) == 0u && ((uint(round(cell.r * 255.h)) >> face) & 1u);
+}
+
+// A lamp as the cells around it know it: where it is from there in 5 bits for each axis, which count from -16. The four bits
+// above hold one more than the level that arrives through the air, because smooth light fades out in the cells next to the last
+// lit ones. So the larger of two is the brighter one. Each cell keeps three of them in two numbers.
+// In a lamp's own cell, its open faces and its size follow, and the second number tells how many more lamps there are in a row
+// in each direction, up to 15.
+constant uint sourceHere = 16u | 16u << 5 | 16u << 10, sourceLevel = 1u << 15, sourceBits = 19u, sourceSize = sourceBits + 6u;
+constant int sourceStep[6] = {1, -1, 1 << 5, -(1 << 5), 1 << 10, -(1 << 10)};
+
+inline uint lampsBeside(uint rows, uint way) {
+    return (rows >> (way * 4u)) & 15u;
+}
+
+inline int3 sourceOffset(uint source) {
+    return int3((uint3(source) >> uint3(0, 5, 10)) & 31u) - 16;
+}
+
+inline bool lampItself(uint source) {
+    return (source & (sourceLevel - 1u)) == sourceHere;
+}
+
+inline uint3 unpackSources(uint2 cell) {
+    constexpr uint mask = (1u << sourceBits) - 1u, rest = 32u - sourceBits;
+    return lampItself(cell.x) ? uint3(cell.x & mask, 0u, 0u)
+                              : uint3(cell.x & mask, cell.y & mask, cell.x >> sourceBits | (cell.y >> sourceBits) << rest);
+}
+
+inline uint2 packSources(uint3 sources) {
+    constexpr uint rest = 32u - sourceBits;
+    return uint2(sources.x | sources.z << sourceBits, sources.y | (sources.z >> rest) << sourceBits);
+}
+
+// They stay in order.
+inline void keepBrightest(thread uint3 &best, uint source) {
+    bool3 same = ((best ^ source) & (sourceLevel - 1u)) == 0u;
+    if (any(same)) best = select(best, max(best, source), same);
+    else best.z = max(best.z, source);
+    if (best.z > best.y) best.yz = best.zy;
+    if (best.y > best.x) best.xy = best.yx;
+}
+
+// One step of the light from lamps through the air, in some sections of the volume. Four bits for each axis tell where the volume
+// keeps one, four more where that is from its first section on. Those with another bit start over with the light of the lamps
+// themselves. For their shadows, each cell also gets the three lamps that bring the most light to it. One in a cave does not get to
+// the ground above, however close it is.
 kernel void spreadLight(texture3d<half, access::read> cells [[texture(0)]],
                         texture3d<half, access::read> before [[texture(1)]],
                         texture3d<half, access::write> after [[texture(2)]],
-                        constant uint &step [[buffer(0)]], uint3 index [[thread_position_in_grid]]) {
-    half4 cell = cells.read(index);
-    uint kind = uint(round(cell.w * 255.h)) & 31u;
-    half4 value = 0;
-    if (kind > 16) {
-        half strength = half(kind - 16) / 15.h;
-        value = half4(cell.rgb * strength, strength);
-    } else if (kind != 1 && step) {
-        half3 colors = 0;
-        half total = 0, peak = 0;
-        for (uint axis = 0; axis < 6; ++axis) {
-            uint3 location = uint3(int3(index) + neighborCells[axis]);
-            if (any(location >= before.get_width())) continue;
-            half4 neighbor = before.read(location);
-            half weight = neighbor.w * neighbor.w * neighbor.w;
-            peak = max(peak, neighbor.w);
-            colors += neighbor.rgb * weight;
-            total += neighbor.w * weight;
+                        texture3d<uint, access::read> sources [[texture(3), function_constant(blockShadowing)]],
+                        texture3d<uint, access::write> nextSources [[texture(4), function_constant(blockShadowing)]],
+                        constant uint *sections [[buffer(0)]], uint3 grid [[thread_position_in_grid]]) {
+    uint section = sections[grid.z >> 4];
+    bool lit = !(section >> 24);
+    int3 place = int3(((uint3(section) >> uint3(0, 4, 8)) & 15u) * 16u + (grid & 15u));
+    int3 index = int3(((uint3(section) >> uint3(12, 16, 20)) & 15u) * 16u + (grid & 15u));
+    half4 cell = cells.read(uint3(place));
+    uint type = cellType(cell), kind = type & 31u;
+    bool lamp = kind > 16u;
+    half3 colors = 0;
+    half total = 0, peak = 0;
+    uint3 best = 0u;
+    uint faces = 0u, rows = 0u;
+    for (uint axis = 0; axis < 6 && kind != 1u && (lamp ? blockShadowing : lit); ++axis) {
+        int3 location = index + neighborCells[axis];
+        bool inside = all(location >= 0) && all(location < fieldSize);
+        if (!lamp && (!inside || sealed(cell, axis))) continue;
+        int3 beside = place + neighborCells[axis];
+        uint3 next = uint3(select(select(beside, fieldSize - 1, beside < 0), int3(0), beside >= fieldSize));
+        uint2 known = blockShadowing && inside && lit ? sources.read(next).rg : 0u;
+        half4 light = lamp || (blockShadowing && !known.x) ? 0.h : before.read(next);
+        // Most cells are dark.
+        if (!lamp && !known.x && light.w == 0.h) continue;
+        half4 neighbor = inside ? cells.read(next) : 0.h;
+        uint other = cellType(neighbor) & 31u;
+        if (other == 1u || sealed(neighbor, axis ^ 1u)) continue;
+        if (lamp) {
+            if (other <= 16u) faces |= 1u << axis;
+            else rows |= min(lampsBeside(known.y, axis) + 1u, 15u) << (axis * 4u);
+            continue;
         }
+        half weight = light.w * light.w * light.w;
+        peak = max(peak, light.w);
+        colors += light.rgb * weight;
+        total += light.w * weight;
+        uint3 brought = unpackSources(known);
+        uint loss = other > 16u ? 0u : sourceLevel;
+        for (uint item = 0; item < 3; ++item)
+            if (brought[item] >= loss + sourceLevel) keepBrightest(best, brought[item] - loss + uint(sourceStep[axis]));
+    }
+    half4 value = 0;
+    uint2 packed = packSources(best);
+    if (lamp) {
+        half strength = half(kind - 16u) / 15.h;
+        value = half4(cell.rgb * strength, strength);
+        packed = uint2(faces ? sourceHere | (kind - 16u) * sourceLevel | faces << sourceBits | (type >> 5) << sourceSize : 0u, rows);
+    } else if (total > 0.h) {
         half strength = max(0.h, peak - 1.h / 15.h);
         half3 tint = colors / max(total, 0.0001h);
         if (kind == 2) tint *= mix(half3(0.1h), half3(1.h), cell.rgb / max(0.01h, brightest(cell.rgb)));
@@ -1201,74 +1300,27 @@ kernel void spreadLight(texture3d<half, access::read> cells [[texture(0)]],
         if (kind == 4) strength *= 0.73h;
         value = half4(tint * strength, strength);
     }
-    after.write(value, index);
+    after.write(value, uint3(place));
+    if (blockShadowing) nextSources.write(uint4(packed, 0u, 0u), uint3(place));
 }
-
-constant uint emitterCap = 4096u;
-constant uint clusterSide = 12u;
-constant uint clusterSlots = 16u;
-constant uint clusterCounts = 1u + emitterCap;
-constant uint clusterLists = clusterCounts + clusterSide * clusterSide * clusterSide;
-
-kernel void collectEmitters(texture3d<half, access::read> cells [[texture(0)]], device atomic_uint *data [[buffer(0)]],
-                            uint3 index [[thread_position_in_grid]]) {
-    uint side = cells.get_width();
-    if (any(index >= side)) return;
-    uint type = uint(round(cells.read(index).w * 255.h));
-    uint kind = type & 31u;
-    if (kind <= 16u) return;
-    uint faces = 0u;
-    for (uint axis = 0; axis < 6; ++axis) {
-        uint3 next = uint3(int3(index) + neighborCells[axis]);
-        uint other = all(next < side) ? uint(round(cells.read(next).w * 255.h)) : 0u;
-        if (other != 1u && other <= 16u) faces |= 1u << axis;
-    }
-    if (!faces) return;
-    uint slot = atomic_fetch_add_explicit(&data[0], 1u, memory_order_relaxed);
-    if (slot < emitterCap)
-        atomic_store_explicit(&data[1u + slot], index.x | (index.y << 6) | (index.z << 12) | ((kind - 16u) << 18)
-                              | (faces << 22) | ((type >> 5) << 28), memory_order_relaxed);
-}
-
-kernel void bucketEmitters(device uint *data [[buffer(0)]], uint index [[thread_position_in_grid]]) {
-    if (index >= clusterSide * clusterSide * clusterSide) return;
-    int3 low = int3(index % clusterSide, index / clusterSide % clusterSide, index / (clusterSide * clusterSide)) * 4;
-    int3 high = low + 3;
-    uint count = min(data[0], emitterCap);
-    uint chosen[clusterSlots];
-    int score[clusterSlots];
-    uint kept = 0;
-    for (uint item = 0; item < count; ++item) {
-        uint packed = data[1u + item];
-        int3 cell = int3(packed & 63u, (packed >> 6) & 63u, (packed >> 12) & 63u);
-        int3 gap = max(max(low - cell, cell - high), int3(0));
-        int reach = int((packed >> 18) & 15u) - (gap.x + gap.y + gap.z);
-        if (reach < -1) continue;
-        if (kept < clusterSlots) {
-            chosen[kept] = packed;
-            score[kept++] = reach;
-            continue;
-        }
-        uint weakest = 0;
-        for (uint slot = 1; slot < clusterSlots; ++slot) if (score[slot] < score[weakest]) weakest = slot;
-        if (reach > score[weakest]) {
-            chosen[weakest] = packed;
-            score[weakest] = reach;
-        }
-    }
-    data[clusterCounts + index] = kept;
-    for (uint slot = 0; slot < kept; ++slot) data[clusterLists + index * clusterSlots + slot] = chosen[slot];
-}
-
-constexpr sampler fieldSampler(coord::normalized, address::clamp_to_zero, filter::linear);
 
 inline half4 blockLight(float3 point, float3 normal, constant Environment &light, texture3d<half> field) {
     if (!(light.surface.z & Field::emission)) return 0.h;
-    float3 relative = point - light.fieldOrigin.xyz;
-    float3 uv = (relative + normal * 0.47f) / light.fieldOrigin.w;
-    float edge = min(min(relative.x, relative.y), relative.z);
-    edge = min(edge, light.fieldOrigin.w - max(max(relative.x, relative.y), relative.z));
-    return field.sample(fieldSampler, uv, level(0)) * half(smoothstep(0.5f, 5.f, edge));
+    float3 relative = point - light.fieldOrigin.xyz, border = min(relative, float3(fieldSize) - relative);
+    return field.sample(repeatLinear, (point + normal * 0.47f) / float3(fieldSize), level(0))
+         * half(smoothstep(0.5f, 5.f, min(border.x, min(border.y, border.z))));
+}
+
+// How much of the light of placed lamps shows, by where that is from the eye.
+inline float lampRange(float3 relative) {
+    return (1.f - smoothstep(float(Lamps::near), float(Lamps::reach), length(relative)))
+         * (1.f - smoothstep(float(Lamps::nearHeight), float(Lamps::height), abs(relative.y)));
+}
+
+// Where no lamp is known, only how bright its light arrives. Far away it looks like that of a torch, as it mostly does up close.
+// The End has no usual lamp.
+inline half4 commonLamp(half level, constant Environment &light) {
+    return half4(otherWorld && light.climate.x > 0.5f ? half3(1.h) : half3(1.h, 0.7h, 0.36h), 1.h) * level;
 }
 
 inline half3 coloredLamp(half4 lamp) {
@@ -1303,11 +1355,11 @@ inline half3 sampleLighting(texture2d<half> lightmap, float block, float sky) {
     return lightmap.sample(lightSampler, float2(block * 240.f + 8.f, sky * 248.f) / 256.f, level(0)).rgb;
 }
 
-inline half3 lampContribution(half3 mapped, half3 pigment, half4 lamp, half existing, half day, half fade) {
+inline half3 lampContribution(half3 mapped, half3 pigment, half4 lamp, half existing, half day) {
     half3 color = mapped;
     half3 hue = lamp.rgb / max(0.015h, lamp.w);
     if (blockLights) {
-        half influence = saturate(lamp.w * 2.2h) * (1.h - day * 0.92h) * fade;
+        half influence = saturate(lamp.w * 2.2h) * (1.h - day * 0.92h);
         color *= mix(half3(1.h), coloredLamp(lamp) * 1.12h, influence);
         half gain = max(lamp.w * lamp.w - existing * existing, 0.h);
         color += pigment * (hue * hue) * (gain * influence * 0.16h);
@@ -1356,9 +1408,8 @@ inline float2 unpackLightLevels(half packed) {
 }
 
 inline bool probeVoxelBlocked(texture3d<half, access::read> cells, float3 fromPos, float3 toPos, float4 cellsOrigin) {
-    float3 mid = (fromPos + toPos) * 0.5f - cellsOrigin.xyz;
-    return all(mid >= 0.f) && all(mid < cellsOrigin.w) &&
-           uint(round(cells.read(uint3(mid)).a * 255.h)) == 1u;
+    float3 mid = (fromPos + toPos) * 0.5f, relative = mid - cellsOrigin.xyz;
+    return insideField(relative, cellsOrigin) && cellType(cells.read(fieldPlace(int3(floor(mid))))) == 1u;
 }
 
 // Chebyshev visibility of a probe from the biased point, negative when the probe holds no data.
@@ -1376,9 +1427,10 @@ inline float probeVisibility(texture2d<half> moments, float3 toProbe, float2 til
 
 inline float4 gatherProbesAt(texture2d<half> probes, texture2d<half> moments, texture3d<half, access::read> cells,
                              float3 point, float3 normal, float3 incomingDir, float4 fieldOrigin, float4 cellsOrigin) {
-    uint side = uint(fieldOrigin.w) >> 1u;
+    constexpr uint side = coreSide / 2;
+    float3 first = fieldOrigin.xyz + float3(coreInset) + 0.5f;
     float3 biased = point + normal * 0.22f - incomingDir * 0.08f;
-    float3 grid = (biased - fieldOrigin.xyz - 0.5f) * 0.5f;
+    float3 grid = (biased - first) * 0.5f;
     int3 base = int3(floor(grid));
     if (any(base < 0) || any(base >= int(side) - 1)) return float4(0.f, 0.f, 0.f, -1.f);
     float3 alpha = saturate(grid - float3(base));
@@ -1392,7 +1444,7 @@ inline float4 gatherProbesAt(texture2d<half> probes, texture2d<half> moments, te
         float weight = tri.x * tri.y * tri.z;
         if (weight < 1.e-3f) continue;
         int3 probeIdx = base + offset;
-        float3 probePos = fieldOrigin.xyz + float3(probeIdx) * 2.f + 0.5f;
+        float3 probePos = first + float3(probeIdx) * 2.f;
         float3 toProbe = probePos - point;
         float toLen = length(toProbe);
         float wrap = toLen > 1.e-4f ? (dot(toProbe / toLen, normal) + 1.f) * 0.5f : 1.f;
@@ -1413,9 +1465,10 @@ inline float4 gatherProbesAt(texture2d<half> probes, texture2d<half> moments, te
 
 inline float4 gatherProbesFast(texture2d<half> probes, texture2d<half> moments, texture3d<half, access::read> cells,
                                float3 point, float3 normal, float3 incomingDir, float3 seed, constant Environment &light) {
-    uint side = uint(light.fieldOrigin.w) >> 1u;
+    constexpr uint side = coreSide / 2;
+    float3 first = light.fieldOrigin.xyz + float3(coreInset) + 0.5f;
     float3 biased = point + normal * 0.22f - incomingDir * 0.08f;
-    float3 grid = (biased - light.fieldOrigin.xyz - 0.5f) * 0.5f;
+    float3 grid = (biased - first) * 0.5f;
     int3 base = int3(floor(grid));
     if (any(base < 0) || any(base >= int(side) - 1)) return float4(0.f, 0.f, 0.f, -1.f);
     float3 alpha = saturate(grid - float3(base));
@@ -1426,7 +1479,7 @@ inline float4 gatherProbesFast(texture2d<half> probes, texture2d<half> moments, 
     float2 normalLocal = (octEncode(normal) * 0.5f + 0.5f) * 4.f + 1.f;
     for (uint attempt = 0u; attempt < 3u; ++attempt) {
         int3 probeIdx = base + candidates[attempt];
-        float3 probePos = light.fieldOrigin.xyz + float3(probeIdx) * 2.f + 0.5f;
+        float3 probePos = first + float3(probeIdx) * 2.f;
         float3 toProbe = probePos - point;
         float toLen2 = dot(toProbe, toProbe);
         float ndot = dot(toProbe, normal);
@@ -1440,9 +1493,9 @@ inline float4 gatherProbesFast(texture2d<half> probes, texture2d<half> moments, 
 }
 
 inline float3 bounceLamps(texture2d<half> lamps, float3 point, float3 normal, constant Environment &light) {
-    float3 cell = floor(point + normal * 0.43f - light.fieldOrigin.xyz);
-    if (any(cell < 0.f) || any(cell >= light.fieldOrigin.w)) return 0;
-    uint2 pixel = uint2(cell.x + light.fieldOrigin.w * cell.z, cell.y);
+    int3 cell = int3(floor(point + normal * 0.43f - light.fieldOrigin.xyz)) - coreInset;
+    if (any(cell < 0) || any(cell >= coreSide)) return 0;
+    uint2 pixel = uint2(cell.x + coreSide * cell.z, cell.y);
     half3 energy = lamps.read(pixel).rgb;
     return float3(energy * energy);
 }
@@ -1525,7 +1578,7 @@ inline float3 tracePaths(float3 origin, float3 normal, float2 pixel, float phase
         if (dynamicLight && lights.count) {
             if (cachedLamps) irradiance += bounceLamps(lamps, origin, normal, light);
             else {
-                float3 local = directLights(origin, normal, pixel, lights, scene, table, light, cells, false, blockLights,
+                float3 local = directLights(origin, normal, false, pixel, lights, scene, table, light, cells, false, blockLights,
                                             camera, actors, actorTable, useModels && localShadows);
                 irradiance += local * local * 0.57f;
             }
@@ -1775,9 +1828,9 @@ inline float2 rainSlopes(float2 world, float time, float rain) {
 
 inline float rainExposure(float3 world, half sky, constant Environment &light, texture2d<float> roof) {
     float2 grid = world.xz - light.fieldOrigin.xz;
-    float side = light.fieldOrigin.w;
+    float side = float(fieldSize.x);
     float2 edge = min(grid, side - grid);
-    float height = roof.sample(texel, grid / side, level(0)).r;
+    float height = roof.sample(texel, fract(world.xz / side), level(0)).r;
     return mix(smoothstep(0.87f, 1.f, float(sky)), step(height, ceil(world.y)),
                smoothstep(0.f, 2.f, min(edge.x, edge.y)));
 }
@@ -1901,11 +1954,12 @@ fragment Land opaque(Pixel input [[stage_in]], texture2d<half> atlas [[texture(0
     }
     half3 ambient = color;
     half4 lamp = 0.h;
-    half lampFade = 0.h;
     if (input.material != 5 && input.blocklight > 0.h) {
-        if (blockLights && distance < 24.f) lamp = blockLight(input.world, geometric, light, field);
-        lampFade = saturate(lamp.w * 64.h) * half(1.f - smoothstep(20.f, 24.f, distance));
-        if (lamp.w < 0.001h) lamp = half4(half3(1.h, 0.7h, 0.36h) * input.blocklight, input.blocklight);
+        lamp = commonLamp(input.blocklight, light);
+        if (blockLights && distance < Lamps::reach) {
+            half4 known = blockLight(input.world, geometric, light, field);
+            lamp = mix(lamp, known, saturate(known.w * 64.h) * half(lampRange(relative)));
+        }
     }
     if (light.haze.w) {
         bool night = moonlit(light);
@@ -1947,10 +2001,9 @@ fragment Land opaque(Pixel input [[stage_in]], texture2d<half> atlas [[texture(0
         }
         half angle = half(dot(normal, light.sun.xyz));
         if (refractive && light.settings.x && visibility > 0.f && strength > 0.h && distance < 24.f && angle > 0.h) {
-            float3 grid = input.world + geometric * 0.04f - light.fieldOrigin.xyz;
-            if (all(grid >= 0.f) && all(grid < light.fieldOrigin.w) &&
-                uint(round(cells.read(uint3(grid)).a * 255.h)) == 3u) {
-                float top = roof.sample(texel, grid.xz / light.fieldOrigin.w, level(0)).r;
+            float3 spot = input.world + geometric * 0.04f, grid = spot - light.fieldOrigin.xyz;
+            if (insideField(grid, light.fieldOrigin) && cellType(cells.read(fieldPlace(int3(floor(spot))))) == 3u) {
+                float top = roof.sample(texel, fract(spot.xz / float(fieldSize.x)), level(0)).r;
                 float depth = top - input.world.y - 0.12f;
                 if (depth > 0.05f && depth < 9.f) {
                     float3 focus = dispersedFocus(input.world.xz, top, depth, view.eyeTime.w, distance, input.skylight,
@@ -1975,12 +2028,11 @@ fragment Land opaque(Pixel input [[stage_in]], texture2d<half> atlas [[texture(0
         }
     }
     if (lamp.w > 0.h) {
-        half3 emission = lampContribution(block, pigment * pigment, lamp, 0.h, input.skylight * daylight, lampFade);
-        color = illuminateSurface(color, ambient, emission);
+        color = illuminateSurface(color, ambient, lampContribution(block, pigment * pigment, lamp, 0.h, input.skylight * daylight));
     }
     bool emissive = input.material == 5 || (useMaps && finish.emission > 0.f);
     half alpha = 1.h;
-    if ((dynamicLight && distance < light.localRange) || ((multiBounce || blockShadowing) && distance < 24.f))
+    if ((dynamicLight && distance < light.localRange) || (multiBounce && distance < 24.f) || (blockShadowing && distance < Lamps::reach))
         alpha = emissive ? emissiveAlpha : input.blocklight * blockAlphaScale;
     if (useMaps && finish.emission > 0.f)
         color = max(color, surface.rgb * surface.rgb * half(finish.emission * light.look.material.w));
@@ -2060,9 +2112,9 @@ fragment half4 farLand(FarPixel input [[stage_in]], float3 weights [[barycentric
     }
     if (blocklight > 0.h && material != 5) {
         half3 full = pigment * sampleLighting(lightmap, blocklight, skylight), block = max(full * full - ambient, 0.h);
-        half4 lamp = half4(half3(1.h, 0.7h, 0.36h) * blocklight, blocklight);
+        half4 lamp = commonLamp(blocklight, light);
         if (light.haze.w) color = fillShadow(color, ambient, shadowFill(lamp, blocklight, 0.h, strength));
-        color = illuminateSurface(color, ambient, lampContribution(block, pigment * pigment, lamp, 0.h, strength, 0.h));
+        color = illuminateSurface(color, ambient, lampContribution(block, pigment * pigment, lamp, 0.h, strength));
     }
     if (material == 5) color = max(color, surface.rgb * surface.rgb * half(light.look.material.w));
     if (tintedAir) {
@@ -2261,13 +2313,16 @@ inline float modelShadow(float3 origin, float3 sun, float2 projected, float dist
     return 1.f - smoothstep(36.f, 48.f, distance);
 }
 
+// What a ray sees through glass and the like, and how far away the layer is that makes up most of it.
+struct Seen { half4 layers; float distance; };
+
 // Front-to-back, premultiplied like the raster glass pass. Only a translucent hit
 // continues the ray. Keep the same origin so the model and terrain distances agree.
-inline half4 traceOptics(ray path, float3 eye, instance_acceleration_structure scene,
-                         device const Geometry *bases, texture2d<half> atlas, texture2d<half> lightmap,
-                         Table table, primitive_acceleration_structure models,
-                         device const ModelMaterial *materials, ModelTable functions, constant ModelBounds &bounds,
-                         bool modelOnly) {
+inline Seen traceOptics(ray path, float3 eye, instance_acceleration_structure scene,
+                        device const Geometry *bases, texture2d<half> atlas, texture2d<half> lightmap,
+                        Table table, primitive_acceleration_structure models,
+                        device const ModelMaterial *materials, ModelTable functions, constant ModelBounds &bounds,
+                        bool modelOnly) {
     Hit model = {};
     if (useModels) {
         ray relative = path;
@@ -2287,6 +2342,8 @@ inline half4 traceOptics(ray path, float3 eye, instance_acceleration_structure s
         if (modelOnly && model.distance == 0.f) return {};
     }
     half4 layers = 0;
+    half most = 0.h;
+    float distance = 0.f;
     for (uint i = 0; i < 5; ++i) {
         Hit hit = hardwareTrace(path, scene, bases, atlas, table);
         if (hit.distance == 0.f) {
@@ -2297,13 +2354,18 @@ inline half4 traceOptics(ray path, float3 eye, instance_acceleration_structure s
         }
         if (hit.opacity > 0.h) {
             half3 lit = hit.color * lightmap.sample(lightSampler, float2(hit.lightUV), level(0)).rgb;
-            layers += half4(lit, 1.h) * (hit.opacity * (1.h - layers.a));
+            half share = hit.opacity * (1.h - layers.a);
+            layers += half4(lit, 1.h) * share;
+            if (share > most) {
+                most = share;
+                distance = hit.distance;
+            }
         }
         if (layers.a >= 0.999h) break;
         path.min_distance = hit.distance + 0.0005f;
         if (path.min_distance >= path.max_distance) break;
     }
-    return layers;
+    return {layers, distance};
 }
 
 constant bool useRays [[function_constant(0)]];
@@ -2802,7 +2864,7 @@ fragment WaterColor lake(Pixel input [[stage_in]], half4 previous [[color(0)]], 
     if ((trace && !borrow) || weakReflection) {
         reflection = traceOptics(ray(input.world, direction, 0.015625f, 96.f), view.eyeTime.xyz,
                                  scene, bases, atlas, lightmap, table,
-                                 models, materials, modelTable, bounds, weakReflection);
+                                 models, materials, modelTable, bounds, weakReflection).layers;
     }
     if (rate) {
         half4 sample = quad_shuffle(reflection, donor);
@@ -2892,7 +2954,7 @@ fragment WaterColor lake(Pixel input [[stage_in]], half4 previous [[color(0)]], 
             if (useRays && dot(refracted, refracted) > 0.5f) {
                 half4 window = traceOptics(ray(input.world, refracted, 0.018f, 48.f), view.eyeTime.xyz,
                                            scene, bases, atlas, lightmap, table,
-                                           models, materials, modelTable, bounds, false);
+                                           models, materials, modelTable, bounds, false).layers;
                 sample = window.rgb + sample * (1.h - window.a);
             }
             transmitted = sample * sample;

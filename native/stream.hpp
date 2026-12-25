@@ -561,6 +561,18 @@ struct Stream {
         return false;
     }
 
+    // The box around what has changed within some distance of the eye, with its low end above the high one if nothing has.
+    std::pair<simd_float3, simd_float3> changes(simd_float3 eye, float reach) const {
+        simd_float3 low = INFINITY, high = -INFINITY;
+        for (const auto &origin : modified) {
+            auto place = scene.place(origin);
+            if (boxDistance(place, eye) > reach * reach) continue;
+            low = simd_min(low, place);
+            high = simd_max(high, place + 16.f);
+        }
+        return {low, high};
+    }
+
     simd_float3 predict(simd_float3 eye, simd_float3 cell) const {
         auto velocity = eye - previous;
         if (!initialized || simd_length_squared(velocity) >= 256.f) return cell;

@@ -177,6 +177,7 @@ inline bool coveredQuad(float3 p0, float3 p3, uint face, constant DistantFrame &
                           device const DistantFace *faces [[buffer(1)]],
                           device const DistantStyleMeta *styles [[buffer(2)]],
                           device const uint4 *biomes [[buffer(3)]], constant int3 &anchor [[buffer(4)]],
+                          constant Environment &light [[buffer(5)]],
                           texture2d<half, access::read> lightmap [[texture(0)]],
                           texture2d<uint, access::read> mask [[texture(1)]]) {
     uint offset = group * 32 + lane;
@@ -248,7 +249,13 @@ inline bool coveredQuad(float3 p0, float3 p3, uint face, constant DistantFrame &
     half dirShade = noShade ? 1.h : half(frame.shade[shadeIdx]);
     uint ao = ((lo >> 30u) & 3u) | (((hi >> 30u) & 3u) << 2u);
     half aoFactor = noShade ? 1.h : half(1.f - 0.16f * (float(ao) / 15.f));
-    half3 illumination = lightmap.read(uint2(blockLight, skyLight)).rgb * (dirShade * aoFactor);
+    half3 illumination = lightmap.read(uint2(blockLight, skyLight)).rgb;
+    if (blockLights && blockLight && !waterSurface) {
+        half3 dark = lightmap.read(uint2(0, skyLight)).rgb, ambient = dark * dark, block = max(illumination * illumination - ambient, 0.h);
+        half4 lamp = commonLamp(half(blockLight) / 15.h, light);
+        illumination = sqrt(ambient + lampContribution(block, 1.h, lamp, 0.h, half(skyLight) / 15.h * half(light.sunlight.w)));
+    }
+    illumination *= dirShade * aoFactor;
     uint styleFace = styleId | (face << 16u) | (skyLight << 20u);
 
     for (uint corner = 0; corner < 4; ++corner) {

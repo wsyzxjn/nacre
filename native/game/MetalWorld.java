@@ -373,7 +373,7 @@ public final class MetalWorld {
         records = 0;
         distant.render(handle, client.level, level, target.width, target.height, projection, camera.viewRotationMatrix,
                 eye, hidden, visibilityBits, reach);
-        if (anchor.follow(eye.x, eye.z)) lightVolume.relocate();
+        if (anchor.follow(eye.x, eye.z)) lightVolume.clear();
         models.clear();
         boolean reflect = reflections(underwater);
         modelChannels = (reflect ? REFLECT : 0) | (entityShadows(level) ? CAST : 0) | (lights.castsShadows() ? LOCAL : 0);

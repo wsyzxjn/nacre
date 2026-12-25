@@ -41,7 +41,7 @@ static void distantBlend(MTL4RenderPipelineColorAttachmentDescriptor *state, boo
 }
 
 static MTL4PipelineDescriptor *distantDescriptor(bool water, bool sky, uint flags) {
-    auto desc = meshDescriptor(shader(@"dispatchDistant"), shader(@"emitDistant"));
+    auto desc = meshDescriptor(shader(@"dispatchDistant"), shader(@"emitDistant", surfaceOptions(false, flags & (coloredBlocks | otherWorld))));
     uint mask = cloudShadows | cloudReflections | terrainShadows | scatteringSky | otherWorld;
     desc.fragmentFunctionDescriptor = shader(@"shadeDistant", surfaceOptions(sky, flags & mask));
     desc.colorAttachments[0].pixelFormat = colorFormat;
@@ -515,6 +515,7 @@ struct DistantRenderer {
         bindBuffer<MTLRenderStageMesh>(styleFaces, 1);
         bindBuffer<MTLRenderStageMesh>(styleMeta, 2);
         bindBuffer<MTLRenderStageMesh>(biomeColors, 3);
+        constants<MTLRenderStageMesh>(renderer.environment, 5);
         bindTexture<MTLRenderStageMesh>(encoder, renderer.lightmap, 0);
         bindTexture<MTLRenderStageMesh>(encoder, sectionMask, 1);
         constants<MTLRenderStageFragment>(frame);

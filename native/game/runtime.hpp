@@ -160,7 +160,7 @@ struct Game {
             if (!(profile.features & coloredBlocks)) profile.features &= ~blockShadows;
             bool changeTier = !frames || quality != profile.quality;
             bool changeSky = skyActive != (renderer.panorama != nil);
-            bool changeClouds = (renderer.features ^ profile.features) & (cloudShadows | cloudReflections | terrainShadows | scatteringSky | otherWorld);
+            bool changeDistant = (renderer.features ^ profile.features) & (coloredBlocks | cloudShadows | cloudReflections | terrainShadows | scatteringSky | otherWorld);
             bool changeLut = lutActive != (renderer.grading != nil);
             bool changeAir = (renderer.features ^ profile.features) & (fogLighting | weatherClouds | scatteringSky);
             quality = profile.quality;
@@ -170,7 +170,7 @@ struct Game {
             Compilation pipelines;
             if (changeTier || changeSky || ((renderer.features ^ profile.features) & (guideMask | waterLighting)))
                 renderer.configure(pipelines, quality, profile.features);
-            if (distant && (changeSky || changeClouds)) distant->configure(pipelines, skyActive, profile.features);
+            if (distant && (changeSky || changeDistant)) distant->configure(pipelines, skyActive, profile.features);
             if (postEnabled && (changeTier || changeLut || changeAir))
                 renderer.post = std::make_unique<Post>(pipelines, quality, lutActive, profile.features);
             if (renderer.post) renderer.post->reset();
@@ -200,7 +200,11 @@ struct Game {
         stream.consume(data, count);
         fixed = fixed && stream.modified.empty();
         bool shadowDirty = stream.changesShadow(view, frame.environment);
-        if (shadowDirty) renderer.radiance.valid = false;
+        // Chunks that load far away while someone walks have no part in the light that is traced.
+        if (auto [low, high] = stream.changes(view.eyeTime.xyz, float(Lamps::reach) + 16.f); low.x < high.x) {
+            renderer.radiance.disturb(low, high);
+            if (shadowDirty) renderer.radiance.valid = false;
+        }
         if (stream.publishRaster(view.eyeTime.xyz, input.visibility, frame.environment.settings.w)) terrain.valid = false;
         stream.useRaster(command);
         hold(renderer.test);
@@ -262,7 +266,7 @@ extern "C" JNIEXPORT jlong JNICALL Java_dev_nacre_MetalWorld_open(
 }
 
 extern "C" JNIEXPORT void JNICALL Java_dev_nacre_LightVolume_upload(
-        JNIEnv *env, jclass, jlong handle, jobject cells, jobject heights, jint left, jint bottom, jint back, jint flags, jint waterTop) {
+        JNIEnv *env, jclass, jlong handle, jobject volume, jobject heights, jint left, jint bottom, jint back, jboolean edited) {
     metal::call(env, [&] {
         auto &renderer = reinterpret_cast<Game *>(handle)->renderer;
         if (!heights) {
@@ -270,13 +274,17 @@ extern "C" JNIEXPORT void JNICALL Java_dev_nacre_LightVolume_upload(
             return;
         }
         if (env->GetDirectBufferCapacity(heights) != LightField::heightBytes ||
-            (cells && env->GetDirectBufferCapacity(cells) != LightField::gridBytes))
+            (volume && env->GetDirectBufferCapacity(volume) != LightField::volumeBytes))
             throw std::runtime_error("Invalid block volume dimensions");
-        auto *blocks = cells ? static_cast<const uint *>(env->GetDirectBufferAddress(cells)) : nullptr;
+        auto *blocks = volume ? static_cast<const LightUpdate *>(env->GetDirectBufferAddress(volume)) : nullptr;
         auto *roof = static_cast<const float *>(env->GetDirectBufferAddress(heights));
-        renderer.field.waterTop = float(waterTop);
-        renderer.field.update(blocks, roof, {float(left), float(bottom), float(back), float(LightField::side)}, uint(flags));
-        if (cells) renderer.radiance.valid = false;
+        renderer.field.update(blocks, roof, {float(left), float(bottom), float(back), 1.f}, edited);
+        for (int index = 0; blocks && index < blocks->sections; ++index) {
+            int entry = blocks->slots[index];
+            auto low = renderer.field.corner(entry & 0xffff);
+            if (entry & LightUpdate::replaced) renderer.radiance.disturb(low, low + 16.f);
+        }
+        if (blocks && edited) renderer.radiance.valid = false;
     });
 }
 

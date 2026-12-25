@@ -5,6 +5,7 @@
 #import <simd/simd.h>
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
@@ -162,7 +163,7 @@ static MTLFunctionConstantValues *textureOptions(bool enabled) {
 
 static constexpr uint guideMask = metalDenoise | bounceVolume | glossySurfaces | blockShadows;
 static constexpr uint terrainLighting = dynamicLights | cloudShadows | detailMaterials | surfaceMaps | softLighting | coloredBlocks | guideMask | interactiveWater | wetGround | terrainShadows | waterOptics | scatteringSky | otherWorld;
-static constexpr uint remoteLighting = cloudShadows | terrainShadows | scatteringSky | otherWorld;
+static constexpr uint remoteLighting = coloredBlocks | cloudShadows | terrainShadows | scatteringSky | otherWorld;
 static constexpr uint waterLighting = cloudShadows | cloudReflections | interactiveWater | waterOptics | scatteringSky | softWater | otherWorld | submergedView
                                      | bounceVolume | blockShadows;
 
@@ -660,7 +661,7 @@ struct Renderer {
             environment.surface.w = 1;
         }
         if (field.roof) {
-            if (features & (coloredBlocks | bounceVolume)) field.prepare(command, features & blockShadows);
+            field.prepare(command, features & (coloredBlocks | bounceVolume), features & blockShadows);
             environment.surface.z = field.properties;
             environment.fieldOrigin = field.origin;
             environment.glassLow = field.glassLow;
@@ -817,9 +818,9 @@ struct Renderer {
         bool actors = (cast && !moving) || ((models.channels & Models::local) && environment.localRange > 0.f);
         float sunRange = cast ? 48.f : (beam && (features & (rayShadows | indirectLight)) ? 24.f : 0.f);
         float range = std::max(environment.localRange, sunRange);
-        if ((features & bounceVolume) || (radiance.shadowing && field.listed())) range = std::max(range, 24.f);
+        if (features & bounceVolume) range = std::max(range, 24.f);
         if (features & glossySurfaces) range = std::max(range, 40.f);
-        radiance.active = scene.world && range > 0.f;
+        radiance.active = scene.world && (range > 0.f || (radiance.shadowing && field.sourced()));
         if (!radiance.active) {
             radiance.valid = false;
             return;
@@ -834,7 +835,7 @@ struct Renderer {
                        state, intersections(state, slot), range, actors ? &models : nullptr, moving, cadence, busy, field, guides, motion);
         busy |= radiance.traced == cadence.now;
         if (cast && radiance.walking) radiance.cast(command, view, environment, depth, shadows.depth, models, guides);
-        if (radiance.mirrorDue(cadence, quality)) {
+        if (radiance.mirrorDue(cadence)) {
             bool reflected = models.channels & 1u;
             radiance.reflect(command, scene, view, environment, color, depth, lightmap,
                              intersections(radiance.mirrors[reflected], mirrorSlot + reflected), reflected ? &models : nullptr, guides);

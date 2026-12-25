@@ -45,6 +45,11 @@ enum Bits : unsigned {
 };
 }
 
+// How far from the eye placed lamps color the light and throw shadows, also up and down. Both fade out from near on.
+namespace Lamps {
+enum : unsigned { near = 40, reach = 64, nearHeight = 24, height = 36 };
+}
+
 namespace Landscape {
 enum : unsigned { windRange = 64 };
 // Which batches a draw selects. Those outside wind range neither move nor receive any light from nearby.

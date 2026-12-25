@@ -100,13 +100,13 @@ int main(int argc, char **argv) {
         NSArray<NSString *> *functions = @[
             @"dispatchTerrain", @"emitTerrain", @"opaque", @"shadowCutout",
             @"lake", @"repeatLake", @"tintedLake", @"atmosphere", @"dimensionSky",
-            @"traceLight", @"traceMirror", @"traceCast", @"markCast", @"markScreen", @"traceBlockShadow", @"smoothBlockShadow", @"copyScene", @"applyLight", @"probeLight", @"probeLamp",
+            @"traceLight", @"traceMirror", @"softenMirror", @"traceCast", @"markCast", @"markScreen", @"traceBlockShadow", @"smoothBlockShadow", @"clearBlockShadow", @"copyScene", @"applyLight", @"probeLight", @"probeLamp",
             @"svgfStep1", @"svgfStep3", @"integrateFog", @"cloudAtlas",
             @"volumetricClouds", @"bloomPrefilter", @"bloomDown", @"bloomUp", @"bloomMerge", @"occlusion",
             @"tabulateTone", @"resolveScreen", @"resolve", @"restoreTerrain",
             @"dispatchDistant", @"emitDistant", @"emitMountain", @"shadeDistant", @"compositeDistant",
             @"skyTransmittance", @"skyMultipleScattering", @"skyRadiance", @"skyAerial", @"mapEndVeils",
-            @"coverage", @"spreadLight", @"collectEmitters", @"bucketEmitters", @"modelBounds"
+            @"coverage", @"spreadLight", @"modelBounds"
         ];
         uint checked = 0;
         for (const auto &profile : profiles) {

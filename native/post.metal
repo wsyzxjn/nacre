@@ -55,6 +55,8 @@ struct LightFrame {
     // y: 1 for a light change, 2 after a field edit, 3 for a moving emitter.
     // z: flags, see below.
     uint4 progress;
+    // The surroundings of blocks that have just changed, where the shadows of lamps have to follow at once.
+    float4 changedLow, changedHigh;
 };
 
 constant bool indirectLight = (effects & Feature::indirectLight) != 0;
@@ -63,7 +65,7 @@ constant bool bounceHistory = indirectLight && !denoiseRays && !nativeSvgf;
 constant bool readHistory = bounceHistory || nativeSvgf;
 constant bool readGuides = multiBounce || glossy || blockShadowing;
 constant bool needsLightmap = dynamicLight || blockLights || blockShadowing;
-constant bool compositeAlbedo = multiBounce || (dynamicLight && writeGuides);
+constant bool compositeAlbedo = multiBounce || glossy || (dynamicLight && writeGuides);
 constant bool castShadows = (effects & Feature::entityShadows) != 0;
 // For traceLight, whether there is a history of the bounced light and whether to include the shadows of entities.
 constant uint pastBounce = 1u, withCasts = 2u;
@@ -117,11 +119,10 @@ inline float3 accumulateBounce(float3 incoming, float3 point, constant LightFram
 fragment half4 probeLamp(ScreenPosition input [[stage_in]], instance_acceleration_structure scene [[buffer(1)]],
                          Table table [[buffer(4)]], constant Environment &light [[buffer(5)]],
                          constant LocalLights &sources [[buffer(6)]], texture3d<half, access::read> cells [[texture(12)]]) {
-    uint2 index = uint2(input.position.xy);
-    uint side = cells.get_width();
-    uint3 cell = uint3(index.x % side, index.y, index.x / side);
-    if (uint(round(cells.read(cell).a * 255.h)) == 1u) return 0.h;
-    float3 origin = light.fieldOrigin.xyz + float3(cell) + 0.5f;
+    int2 index = int2(input.position.xy);
+    int3 cell = int3(light.fieldOrigin.xyz) + coreInset + int3(index.x % coreSide, index.y, index.x / coreSide);
+    if (cellType(cells.read(fieldPlace(cell))) == 1u) return 0.h;
+    float3 origin = float3(cell) + 0.5f;
     float3 illumination = 0;
     uint visible = 0;
     for (uint sourceIndex = 0; sourceIndex < sources.count; ++sourceIndex) {
@@ -165,13 +166,13 @@ kernel void probeLight(constant ProbeParams &params [[buffer(0)]],
                        texture2d<half, access::write> outProbes [[texture(20)]],
                        texture2d<half, access::write> outMoments [[texture(21)]],
                        uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
-    uint side = cells.get_width() / 2u;
+    constexpr uint side = coreSide / 2;
     uint3 probeIdx = uint3(group.x % side, group.y, group.x / side);
-    uint3 cell = probeIdx * 2u;
+    int3 cell = int3(light.fieldOrigin.xyz) + coreInset + int3(probeIdx) * 2;
     uint2 tileBase = uint2((probeIdx.x + probeIdx.z * side) * 6u, probeIdx.y * 6u);
-    bool solid = uint(round(cells.read(cell).a * 255.h)) == 1u;
+    bool solid = cellType(cells.read(fieldPlace(cell))) == 1u;
     if (solid) return clearProbe(outProbes, outMoments, tileBase, lane);
-    float3 origin = light.fieldOrigin.xyz + float3(cell) + 0.5f;
+    float3 origin = float3(cell) + 0.5f;
     float axisY = 1.f - 2.f * (float(lane) + 0.5f) / 32.f;
     float ringRadius = sqrt(max(0.f, 1.f - axisY * axisY));
     float azimuth = float(lane) * 2.39996323f + float((probeIdx.x * 7u + probeIdx.y * 13u + probeIdx.z * 23u) & 15u) * 0.392699f;
@@ -289,62 +290,98 @@ inline half svgfWeight(half cosine, half depthGap, half lumaGap) {
     return (facing * facing) * (1.h / (1.h + depthGap * depthGap)) * (1.h / (1.h + lumaGap * lumaGap));
 }
 
-inline float emitterWeight(uint packed, float3 receiver) {
-    float3 gap = abs(float3(packed & 63u, (packed >> 6) & 63u, (packed >> 12) & 63u) - receiver);
-    float reach = float((packed >> 18) & 15u) - (gap.x + gap.y + gap.z);
-    if (reach <= -1.f) return 0.f;
-    float level = max(reach, 0.5f) / 15.f;
+inline float sourceWeight(uint source) {
+    float level = max(float(source / sourceLevel) - 1.f, 0.5f) / 15.f;
     float brightness = level / (4.f - 3.f * level);
-    return brightness * brightness * saturate(reach + 1.f);
+    return brightness * brightness;
 }
 
-inline float blockVisibility(float3 origin, float3 normal, float3 world, float2 pixel, float phase,
-                             constant Environment &light, device const uint *emitters,
-                             instance_acceleration_structure scene, Table table) {
-    float3 receiver = world - light.fieldOrigin.xyz + normal * 0.5f;
-    int3 air = int3(floor(receiver));
-    if (any(uint3(air) >= uint(light.fieldOrigin.w))) return -1.f;
-    uint cluster = uint(air.x >> 2) + (uint(air.y >> 2) + uint(air.z >> 2) * clusterSide) * clusterSide;
-    uint kept = min(emitters[clusterCounts + cluster], clusterSlots);
-    device const uint *list = emitters + clusterLists + cluster * clusterSlots;
-    float total = 0.f;
-    for (uint slot = 0; slot < kept; ++slot) total += emitterWeight(list[slot], receiver - 0.5f);
-    if (total <= 0.f) return -1.f;
-    uint3 h = uint3(uint2(pixel), uint(phase)) * 1664525u + 1013904223u;
-    h.x += h.y * h.z; h.y += h.z * h.x; h.z += h.x * h.y;
-    h ^= h >> 16u;
-    h.x += h.y * h.z; h.y += h.z * h.x; h.z += h.x * h.y;
+// Lamps that touch are one large light, like a lake of lava. This picks a part of it, starting from the one closest to a cell.
+// Going on along the side that faces the cell, each lamp counts for about 0.6 times as much as the one before.
+inline int3 partOfLight(int3 lamp, uint2 own, int3 cell, uint side, uint3 random, texture3d<uint, access::read> sources) {
+    int3 first = lamp;
+    for (uint turn = 1; turn < 3; ++turn) {
+        uint axis = (side / 2u + turn) % 3u;
+        bool level = lamp[axis] == cell[axis];
+        // The nearest lamp has as many steps on both sides only if it is level with the cell.
+        float reach = log(max(float(random[turn]), 1.f) * (1.f / 4294967296.f)) * (1.f / log(0.6f)) + (level ? 0.4368f : 0.f);
+        uint way = axis * 2u + ((level ? (random.x >> turn) & 1u : lamp[axis] > cell[axis]) ? 0u : 1u);
+        if (!lampsBeside(own.y, way)) way ^= 1u;
+        // Past the end it starts again, which leaves the shares of the others as they are.
+        int steps = min(int(reach), 15) % int(lampsBeside(own.y, way) + 1u);
+        if (!steps) continue;
+        lamp += neighborCells[way] * steps;
+        own = sources.read(fieldPlace(lamp)).rg;
+    }
+    // Some parts are covered.
+    return (own.x >> (sourceBits + side)) & 1u ? lamp : first;
+}
+
+// Whether one of the lamps whose light arrives at a point is in sight of it. Negative where no lamp is known.
+inline float blockVisibility(float3 origin, float3 normal, float3 world, float2 pixel, float phase, constant Environment &light,
+                             texture3d<uint, access::read> sources, instance_acceleration_structure scene, Table table) {
+    auto mixed = [](uint3 h) {
+        h.x += h.y * h.z; h.y += h.z * h.x; h.z += h.x * h.y;
+        return h;
+    };
+    uint3 h = mixed(uint3(uint2(pixel), uint(phase)) * 1664525u + 1013904223u);
+    h = mixed(h ^ (h >> 16u));
     uint h4 = (h.x ^ (h.y * 0x9e3779b9u)) * 747796405u + 2891336453u;
     h4 = ((h4 >> ((h4 >> 28u) + 4u)) ^ h4) * 277803737u;
     h4 ^= h4 >> 22u;
     float4 random = float4(h.x, h.y, h.z, h4) * (1.f / 4294967296.f);
-    float target = random.x * total;
-    uint chosen = 0u;
-    float share = 0.5f;
-    for (uint slot = 0; slot < kept; ++slot) {
-        float weight = emitterWeight(list[slot], receiver - 0.5f);
-        if (weight <= 0.f) continue;
-        chosen = list[slot];
-        target -= weight;
-        if (target < 0.f) {
-            share = -target / weight;
-            break;
+    // Picks one of the cells around the point as often as an interpolation between them would weigh it.
+    h = mixed(h ^ (h >> 16u));
+    float3 receiver = world + normal * 0.47f;
+    auto inside = [&](int3 cell) {
+        int3 index = cell - int3(light.fieldOrigin.xyz);
+        return all(index >= 0) && all(index < fieldSize);
+    };
+    auto known = [&](int3 cell) { return inside(cell) ? unpackSources(sources.read(fieldPlace(cell)).rg) : 0u; };
+    int3 low = int3(floor(receiver - 0.5f)), cell = int3(floor(receiver - 0.5f + float3(h) * (1.f / 4294967296.f)));
+    uint3 lamps = known(cell);
+    if (!lamps.x) lamps = known(cell = int3(floor(receiver)));
+    // Smooth light still reaches into the corners of the cells beyond.
+    for (int index = 0; !lamps.x && index < 8; ++index) lamps = known(cell = low + ((int3(index) >> int3(0, 1, 2)) & 1));
+    if (!lamps.x) return -1.f;
+    // Those that touch a brighter one are a part of the same light.
+    auto touch = [](uint one, uint other) {
+        int3 apart = abs(sourceOffset(one) - sourceOffset(other));
+        return apart.x + apart.y + apart.z <= 1;
+    };
+    float3 weights = float3(sourceWeight(lamps.x), sourceWeight(lamps.y), sourceWeight(lamps.z));
+    if (!lamps.y || touch(lamps.x, lamps.y)) weights.y = 0.f;
+    if (!lamps.z || touch(lamps.x, lamps.z) || touch(lamps.y, lamps.z)) weights.z = 0.f;
+    float target = random.x * (weights.x + weights.y + weights.z);
+    uint choice = 0u;
+    while (choice < 2u && target >= weights[choice]) target -= weights[choice++];
+    if (weights[choice] <= 0.f) choice = 0u;
+    float share = weights[choice] > 0.f ? target / weights[choice] : 0.5f;
+    int3 lamp = cell + sourceOffset(lamps[choice]);
+    // When the volume moves on, the light of a lamp stays for a while after the lamp itself has left.
+    uint2 own = inside(lamp) ? sources.read(fieldPlace(lamp)).rg : 0u;
+    if (!lampItself(own.x)) own = uint2(63u << sourceBits | 2u << sourceSize, 0u);
+    float3 relative = origin - (float3(lamp) + 0.5f);
+    uint3 sides = uint3(0, 2, 4) + uint3(relative < 0.f), open = (uint3(own.x) >> (sourceBits + sides)) & 1u;
+    float3 facing = float3(open) * (abs(relative) - 0.5f);
+    uint front = facing.x >= max(facing.y, facing.z) ? 0u : facing.y >= facing.z ? 1u : 2u;
+    if (facing[front] > 0.f) {
+        int3 part = partOfLight(lamp, own, cell, sides[front], mixed(h ^ (h >> 16u)), sources);
+        if (any(part != lamp)) {
+            relative -= float3(part - lamp);
+            open = uint3(uint3(0, 1, 2) == front);
         }
     }
-    float3 low = light.fieldOrigin.xyz + float3(chosen & 63u, (chosen >> 6) & 63u, (chosen >> 12) & 63u);
-    float3 relative = origin - (low + 0.5f);
     float3 gap = abs(relative) - 0.5f;
     if (all(gap < 0.01f)) return 1.f;
-    float radius = float((chosen >> 28) + 1u) / 24.f;
+    float radius = float(((own.x >> sourceSize) & 7u) + 1u) / 24.f;
     float3 offset = (2.f * random.yzw - 1.f) * radius - relative;
     float3 entry = gap / max(abs(offset), 1.e-6f);
     uint axis = entry.x >= entry.y && entry.x >= entry.z ? 0u : entry.y >= entry.z ? 1u : 2u;
     float fraction = entry[axis];
-    uint3 sides = uint3(22, 24, 26) + uint3(relative < 0.f);
-    uint3 open = (uint3(chosen) >> sides) & 1u;
     if (!open[axis]) {
         float3 squared = dot(relative, relative) + 0.25f - abs(relative);
-        float3 facing = float3(open) * max(gap, 0.f) * rsqrt(max(squared, 1.e-8f));
+        facing = float3(open) * max(gap, 0.f) * rsqrt(max(squared, 1.e-8f));
         float sum = facing.x + facing.y + facing.z;
         if (sum <= 0.f) return 0.f;
         float pick = min(share, 1.f) * sum;
@@ -358,37 +395,24 @@ inline float blockVisibility(float3 origin, float3 normal, float3 world, float2 
     return float(!obstructed(ray(origin, offset / span, 0.01f, reach), scene, table));
 }
 
-// The visibility of block light at a pixel, from the four samples around it that lie at its depth. The first argument holds
-// their visibility, the second their share of 24 blocks.
-inline half upsampleShadow(half4 visible, half4 depths, float2 position, float eyeDepth) {
+// How much each of the four samples around a place counts, by how close it is and how well its depth matches. The depths are
+// shares of the range.
+inline half4 surfaceShares(half4 depths, float2 position, float eyeDepth) {
     half2 far = half2(fract(position - 0.5f));
     half4 weights = half4(1.h - far.x, far.x, far.x, 1.h - far.x) * half4(far.y, far.y, 1.h - far.y, 1.h - far.y);
-    half4 gap = half4(abs(float4(depths) * 24.f - eyeDepth) / (0.025f * eyeDepth + 0.02f)), square = gap * gap;
+    half4 gap = half4(abs(float4(depths) * float(Lamps::reach) - eyeDepth) / (0.025f * eyeDepth + 0.02f)), square = gap * gap;
     weights = select(weights / (1.h + min(square, 100.h) * min(square, 100.h)), half4(0.h), depths <= 0.h);
     half total = dot(weights, half4(1.h));
-    if (total > 1.e-3h) return dot(visible, weights) / total;
-    half least = min(min(gap.x, gap.y), min(gap.z, gap.w));
-    return gap.x == least ? visible.x : gap.y == least ? visible.y : gap.z == least ? visible.z : visible.w;
+    if (total > 1.e-3h) return weights / total;
+    half4 closest = half4(gap == min(min(gap.x, gap.y), min(gap.z, gap.w)));
+    return closest / dot(closest, half4(1.h));
 }
 
-// Smooths the visibility along surfaces. Together with the filter above this spreads each sample over 0.75 pixels.
-kernel void smoothBlockShadow(texture2d<float, access::read> traced [[texture(0)]], texture2d<float, access::write> smooth [[texture(1)]],
-                              uint2 gid [[thread_position_in_grid]]) {
-    int2 limit = int2(smooth.get_width(), smooth.get_height()) - 1, here = int2(gid);
-    if (any(here > limit)) return;
-    float4 center = traced.read(gid);
-    float eyeDepth = center.b * 24.f, tolerance = 0.025f * eyeDepth + 0.02f, sum = center.r, total = 1.f;
-    for (int index = 0; center.b > 0.f && index < 9; ++index) {
-        int2 offset = int2(index % 3, index / 3) - 1;
-        if (all(offset == 0)) continue;
-        float4 other = traced.read(uint2(clamp(here + offset, int2(0), limit)));
-        float ratio = abs(other.b * 24.f - eyeDepth) / tolerance;
-        float weight = other.b <= 0.f ? 0.f : (any(offset == 0) ? 0.324f : 0.105f) / (1.f + ratio * ratio * ratio * ratio);
-        sum += other.r * weight;
-        total += weight;
-    }
-    smooth.write(float4(sum / total, center.b, 0.f, 0.f), gid);
-}
+// The passes for the shadows of placed lamps only look at the blocks of 8 × 8 pixels that their light gets to. What they share
+// with the last frame begins with the size of a dispatch over the list of these blocks and the last frame with a shadow in any of
+// them. That is there twice, for frames that take turns. After the size of the grid follow, also twice, the last frame in which
+// each block was listed and the list itself.
+constant uint shadowSeen = 3u, shadowGrid = 8u, shadowBlocks = 10u;
 
 inline float blockShare(half packed, texture2d<half> lightmap) {
     float2 levels = unpackLightLevels(packed);
@@ -398,23 +422,77 @@ inline float blockShare(half packed, texture2d<half> lightmap) {
     return 1.f - float(brightest(dark * dark)) / max(float(brightest(lit * lit)), 1.e-4f);
 }
 
+// Smooths the visibility along surfaces. Together with the filter of the texture this spreads each sample over 0.75 pixels. The
+// other image tells by how much the shadows darken what the lightmap has lit.
+kernel void smoothBlockShadow(constant LightFrame &frame [[buffer(2)]], device const uint *shadowState [[buffer(14)]],
+                              constant uint4 &shadowInfo [[buffer(15)]],
+                              texture2d<float, access::read> traced [[texture(0)]],
+                              texture2d<float, access::write> smooth [[texture(1)]], texture2d<float, access::write> shade [[texture(2)]],
+                              texture2d<half> lightmap [[texture(4)]], texture2d<half> geometry [[texture(9)]],
+                              uint2 group [[threadgroup_position_in_grid]], uint2 inBlock [[thread_position_in_threadgroup]]) {
+    uint across = shadowState[shadowGrid], total = across * shadowState[shadowGrid + 1u];
+    device const uint *marks = shadowState + shadowBlocks + 2u * shadowInfo.x * total;
+    uint block = marks[total + group.x];
+    uint2 gid = uint2(block % across, block / across) * 8u + inBlock;
+    int2 limit = int2(smooth.get_width(), smooth.get_height()) - 1, here = int2(gid);
+    if (any(here > limit)) return;
+    float4 center = traced.read(gid);
+    float eyeDepth = center.b * float(Lamps::reach), tolerance = 0.025f * eyeDepth + 0.02f, sum = center.r, weights = 1.f;
+    for (int index = 0; center.a > 0.f && index < 9; ++index) {
+        int2 offset = int2(index % 3, index / 3) - 1;
+        if (all(offset == 0)) continue;
+        uint2 beside = uint2(clamp(here + offset, int2(0), limit)), away = beside >> 3u;
+        if (marks[away.x + away.y * across] != shadowInfo.y) continue;
+        float4 other = traced.read(beside);
+        float ratio = abs(other.b * float(Lamps::reach) - eyeDepth) / tolerance;
+        float weight = other.b <= 0.f ? 0.f : (any(offset == 0) ? 0.324f : 0.105f) / (1.f + ratio * ratio * ratio * ratio);
+        sum += other.r * weight;
+        weights += weight;
+    }
+    float visible = mix(1.f, sum / weights, center.a);
+    half3 share = 1.h;
+    if (visible < 0.998f) {
+        float2 uv = (floor((float2(gid) + 0.5f) / float2(limit + 1) / frame.sampling.xy) + 0.5f) * frame.sampling.xy;
+        float2 levels = unpackLightLevels(geometry.sample(texel, uv, level(0)).z);
+        float sky = otherWorld ? 0.f : levels.y;
+        half3 lit = sampleLighting(lightmap, levels.x, sky), dark = sampleLighting(lightmap, 0.f, sky);
+        half3 full = lit * lit, ambient = dark * dark;
+        share = sqrt(saturate((ambient + half(visible) * max(full - ambient, 0.h)) / max(full, half3(1.e-4h))));
+    }
+    smooth.write(float4(visible, center.b, 0.f, 0.f), gid);
+    shade.write(float4(float3(share), 1.f), gid);
+}
+
+// Clears the blocks that only the last frame has written.
+kernel void clearBlockShadow(device const uint *shadowState [[buffer(14)]], constant uint4 &shadowInfo [[buffer(15)]],
+                             texture2d<float, access::write> smooth [[texture(1)]],
+                             uint2 group [[threadgroup_position_in_grid]], uint2 inBlock [[thread_position_in_threadgroup]]) {
+    uint across = shadowState[shadowGrid], total = across * shadowState[shadowGrid + 1u];
+    uint block = shadowState[shadowBlocks + (3u - 2u * shadowInfo.x) * total + group.x];
+    if (shadowState[shadowBlocks + 2u * shadowInfo.x * total + block] == shadowInfo.y) return;
+    uint2 gid = uint2(block % across, block / across) * 8u + inBlock;
+    if (gid.x < smooth.get_width() && gid.y < smooth.get_height()) smooth.write(float4(1.f, 0.f, 0.f, 0.f), gid);
+}
+
 kernel void traceBlockShadow(constant View &view [[buffer(0)]],
                              instance_acceleration_structure scene [[buffer(1)]],
                              constant LightFrame &frame [[buffer(2)]],
                              Table table [[buffer(4)]], constant Environment &light [[buffer(5)]],
-                             device const uint *emitters [[buffer(13)]],
                              device atomic_uint *shadowState [[buffer(14)]],
                              constant uint4 &shadowInfo [[buffer(15)]],
                              depth2d<float> depth [[texture(1)]],
                              texture2d<half> lightmap [[texture(4)]],
                              texture2d<half> geometry [[texture(9)]],
-                            texture2d<float, access::read> prevShadow [[texture(23)]],
-                            texture2d<float, access::write> outShadow [[texture(24)]],
-                             uint2 gid [[thread_position_in_grid]]) {
+                             texture3d<uint, access::read> sources [[texture(11)]],
+                             texture2d<float, access::read> prevShadow [[texture(23)]],
+                             texture2d<float, access::write> outShadow [[texture(24)]],
+                             uint2 group [[threadgroup_position_in_grid]], uint2 inBlock [[thread_position_in_threadgroup]]) {
     uint width = outShadow.get_width(), height = outShadow.get_height();
+    auto state = [&](uint place) { return atomic_load_explicit(&shadowState[place], memory_order_relaxed); };
+    uint across = state(shadowGrid), blocks = across * state(shadowGrid + 1u);
+    uint entry = state(shadowBlocks + (2u * shadowInfo.x + 1u) * blocks + group.x);
+    uint2 block = uint2(entry % across, entry / across), gid = block * 8u + inBlock;
     if (gid.x >= width || gid.y >= height) return;
-    if (gid.x == 0u && gid.y == 0u)
-        atomic_store_explicit(&shadowState[4u + shadowInfo.x], shadowInfo.y, memory_order_relaxed);
     float2 pixelPos = float2(gid) + 0.5f;
     float2 inputUv = pixelPos / float2(width, height);
     float2 texelSize = frame.sampling.xy;
@@ -424,11 +502,13 @@ kernel void traceBlockShadow(constant View &view [[buffer(0)]],
     float eyeDepth = 1.f / max(projected.w, 1.e-6f);
     float3 point = projected.xyz * eyeDepth;
     float distance = length(point);
-    if (sample <= 0.f || eyeDepth >= 24.f || distance >= 24.f) {
+    float shown = lampRange(point);
+    if (sample <= 0.f || shown <= 0.f) {
         outShadow.write(float4(1.f, 0.f, 0.f, 0.f), gid);
         return;
     }
-    float depthNorm = clamp(eyeDepth / 24.f, 1.f / 65535.f, 1.f);
+    shown = max(shown, 1.f / 65535.f);
+    float depthNorm = clamp(eyeDepth / float(Lamps::reach), 1.f / 65535.f, 1.f);
     half4 surface = geometry.sample(texel, uv, level(0));
     if (!matchesTerrain(surface.w, distance) || surface.z < 16.h || surface.z >= emissiveLevels
         || blockShare(surface.z, lightmap) <= 0.02f) {
@@ -439,9 +519,7 @@ kernel void traceBlockShadow(constant View &view [[buffer(0)]],
     if (dot(normal, point) > 0.f) normal = -normal;
     float3 origin = view.eyeTime.xyz + point + normal * 0.008f;
     float prior = 0.f, length = 0.f, total = 0.f;
-    bool hasPrev = frame.offset.w > 0.5f && !(photo && frame.progress.x <= 1u) && shadowInfo.z != 0u
-                && atomic_load_explicit(&shadowState[4u + (shadowInfo.x ^ 1u)], memory_order_relaxed) == shadowInfo.z;
-    if (hasPrev) {
+    if (shadowInfo.z != 0u && !(photo && frame.progress.x <= 1u)) {
         float4 prevClip = frame.previous * float4(point + frame.offset.xyz, 1.f);
         if (prevClip.w > 0.f && all(abs(prevClip.xy) < prevClip.w)) {
             float2 position = (prevClip.xy / prevClip.w * float2(0.5f, -0.5f) + 0.5f + inputUv - uv)
@@ -454,8 +532,10 @@ kernel void traceBlockShadow(constant View &view [[buffer(0)]],
                     float weight = (dx ? fraction.x : 1.f - fraction.x) * (dy ? fraction.y : 1.f - fraction.y);
                     int2 tap = base + int2(dx, dy);
                     if (weight < 1.e-3f || any(uint2(tap) >= uint2(width, height))) continue;
+                    uint2 before = uint2(tap) >> 3u;
+                    if (state(shadowBlocks + 2u * (shadowInfo.x ^ 1u) * blocks + before.x + before.y * across) != shadowInfo.z) continue;
                     float4 past = prevShadow.read(uint2(tap));
-                    if (past.a < 0.5f || abs(past.b * 24.f - prevClip.w) >= tolerance) continue;
+                    if (past.a <= 0.f || abs(past.b * float(Lamps::reach) - prevClip.w) >= tolerance) continue;
                     prior += past.r * weight;
                     length += past.g * 256.f * weight;
                     total += weight;
@@ -464,35 +544,35 @@ kernel void traceBlockShadow(constant View &view [[buffer(0)]],
         }
     }
     float past = total > 0.01f ? length / total : 0.f;
-    uint period = !photo && frame.progress.y != 2u && past >= 12.f ? 4u : 1u;
-    uint2 block = gid >> 3u;
+    float3 world = view.eyeTime.xyz + point;
+    if (all(world > frame.changedLow.xyz) && all(world < frame.changedHigh.xyz)) past = min(past, 1.f);
+    uint period = !photo && past >= 12.f ? 4u : 1u;
     bool traced = period == 1u || (((block.x & 1u) * 2u + (block.y & 1u) * 3u + uint(frame.sampling.z)) & 3u) == 0u;
     float4 result = float4(1.f, 0.f, depthNorm, 0.f);
     if (!traced) {
-        result = float4(saturate(prior / total), saturate(past / 256.f), depthNorm, 1.f);
+        result = float4(saturate(prior / total), saturate(past / 256.f), depthNorm, shown);
     } else {
         // The next trace may be a few frames away. A place that has just come into view starts with several rays, or its noise
         // would last for that much longer.
         uint rays = photo ? 1u : past < 1.f ? 4u : past < 7.f ? 2u : 1u;
         float phase = floor(frame.sampling.z / float(period)), visible = 0.f, found = 0.f;
         for (uint index = 0; index < rays; ++index) {
-            float seen = blockVisibility(origin, normal, view.eyeTime.xyz + point, pixelPos, phase + 256.f * float(index),
-                                         light, emitters, scene, table);
+            float seen = blockVisibility(origin, normal, world, pixelPos, phase + 256.f * float(index),
+                                         light, sources, scene, table);
             if (seen < 0.f) break;
             visible += seen;
             found += 1.f;
         }
         if (found > 0.f) {
             visible /= found;
-            float cap = photo ? 256.f : frame.progress.y == 2u ? 3.f : 24.f;
-            float count = total > 0.01f ? min(past + found, cap) : found;
+            float count = total > 0.01f ? min(past + found, photo ? 256.f : 24.f) : found;
             if (total > 0.01f) visible = mix(prior / total, visible, found / count);
-            result = float4(saturate(visible), saturate(count / 256.f), depthNorm, 1.f);
+            result = float4(saturate(visible), saturate(count / 256.f), depthNorm, shown);
         }
     }
     if (result.r < 0.998f) {
         if (simd_is_first())
-            atomic_store_explicit(&shadowState[6u + shadowInfo.x], shadowInfo.y, memory_order_relaxed);
+            atomic_store_explicit(&shadowState[4u * shadowInfo.x + shadowSeen], shadowInfo.y, memory_order_relaxed);
     }
     outShadow.write(result, gid);
 }
@@ -505,6 +585,7 @@ fragment LightSamples traceLight(ScreenPosition input [[stage_in]], constant Vie
                                 ModelTable modelTable [[buffer(9), function_constant(useModels)]],
                                 constant ModelBounds &bounds [[buffer(10), function_constant(useModels)]],
                                 device atomic_uint *shadowState [[buffer(13), function_constant(blockShadowing)]],
+                                constant uint4 &shadowInfo [[buffer(14), function_constant(blockShadowing)]],
                                 constant LocalLights &lights [[buffer(6)]], texture2d<half> atlas [[texture(0)]],
                                 depth2d<float> depth [[texture(1)]],
                                 texture2d<half> history [[texture(2), function_constant(readHistory)]],
@@ -525,10 +606,24 @@ fragment LightSamples traceLight(ScreenPosition input [[stage_in]], constant Vie
     float eyeDepth = 1.f / max(projected.w, 1.e-6f);
     float3 point = projected.xyz * eyeDepth;
     float distance = length(point);
-    if (sample <= 0.f || distance >= frame.sampling.w) return {};
+    bool lampShadows = blockShadowing && shadowInfo.w && lampRange(point) > 0.f;
+    if (sample <= 0.f || (distance >= frame.sampling.w && !lampShadows)) return {};
     half4 surface = 0;
     if (readGuides) surface = geometry.sample(texel, uv, level(0));
     bool terrain = readGuides && matchesTerrain(surface.w, distance);
+    // The shadows of placed lamps get further than all other light. This lists the blocks for their passes.
+    if (lampShadows && terrain && surface.z >= 16.h && surface.z < emissiveLevels && blockShare(surface.z, lightmap) > 0.02f) {
+        uint across = atomic_load_explicit(&shadowState[shadowGrid], memory_order_relaxed);
+        uint total = across * atomic_load_explicit(&shadowState[shadowGrid + 1u], memory_order_relaxed);
+        uint2 at = uint2(input.position.xy) >> 3u;
+        uint block = at.x + at.y * across, marks = shadowBlocks + 2u * shadowInfo.x * total;
+        if (atomic_load_explicit(&shadowState[marks + block], memory_order_relaxed) != shadowInfo.y
+            && atomic_exchange_explicit(&shadowState[marks + block], shadowInfo.y, memory_order_relaxed) != shadowInfo.y) {
+            uint next = atomic_fetch_add_explicit(&shadowState[4u * shadowInfo.x], 1u, memory_order_relaxed);
+            atomic_store_explicit(&shadowState[marks + total + next], block, memory_order_relaxed);
+        }
+    }
+    if (distance >= frame.sampling.w) return {};
     float3 normal;
     if (terrain) normal = blockShadowing ? octDecode(float2(surface.xy)) : normalize(float3(surface.xyz));
     else {
@@ -542,7 +637,7 @@ fragment LightSamples traceLight(ScreenPosition input [[stage_in]], constant Vie
     float3 direct = 0, indirect = 0;
     float extra = 0;
     if (dynamicLight && distance < light.localRange)
-        direct = directLights(origin, normal, input.position.xy, lights, scene, table, light, cells, softShadows, blockLights,
+        direct = directLights(origin, normal, terrain, input.position.xy, lights, scene, table, light, cells, softShadows, blockLights,
                               view.eyeTime.xyz, models, modelTable, useModels && localShadows);
     bool dayDir = light.sun.y > 0.015f && light.sunlight.w > 0.01f;
     bool moonDir = light.sun.y < -0.015f && light.moonlight.w > 0.01f;
@@ -673,11 +768,6 @@ fragment LightSamples traceLight(ScreenPosition input [[stage_in]], constant Vie
             output.svgfMoments = half2(moments);
         }
     }
-    if (blockShadowing && (light.surface.z & Field::emission) && terrain && distance < 24.f
-        && surface.z >= 16.h && surface.z < emissiveLevels && blockShare(surface.z, lightmap) > 0.02f) {
-        if (simd_is_first())
-            atomic_store_explicit(&shadowState[0], atomic_load_explicit(&shadowState[3], memory_order_relaxed), memory_order_relaxed);
-    }
     output.depthBounce = half4(half(eyeDepth), half3(indirect));
     output.shadowDirect = half4(half(extra), half3(direct));
     return output;
@@ -736,8 +826,15 @@ fragment half4 traceCast(ScreenPosition input [[stage_in]], constant View &view 
     return cast > 0.f ? half4(half(cast * sunlight(shadows, receiver, distance, light.look.lighting.z))) : 0.h;
 }
 
-// What smooth and wet surfaces reflect, and how much of that shows.
-fragment half4 traceMirror(ScreenPosition input [[stage_in]], constant View &view [[buffer(0)]],
+// What smooth and wet surfaces reflect.
+struct Mirrored {
+    half4 color [[color(0)]]; // and how close it is to the surface: 1 there and 0.5 one block away
+    half4 place [[color(1)]]; // of what is reflected, relative to the eye, and how much of the reflection shows
+};
+
+constant float skyDistance = 500.f; // and up to 1000 more, by how much of the sky the surface shows
+
+fragment Mirrored traceMirror(ScreenPosition input [[stage_in]], constant View &view [[buffer(0)]],
                            instance_acceleration_structure scene [[buffer(1)]], constant LightFrame &frame [[buffer(2)]],
                            device const Geometry *bases [[buffer(3)]], Table table [[buffer(4)]],
                            constant Environment &light [[buffer(5)]],
@@ -747,19 +844,19 @@ fragment half4 traceMirror(ScreenPosition input [[stage_in]], constant View &vie
                            constant ModelBounds &bounds [[buffer(10), function_constant(useModels)]],
                            texture2d<half> atlas [[texture(0)]], depth2d<float> depth [[texture(1)]],
                            texture2d<half> lightmap [[texture(4)]], texture2d<half> geometry [[texture(9)]],
-                           texture2d<half> albedo [[texture(10)]], texture2d<half, access::read> blueNoise [[texture(15)]],
-                           texture2d<half> source [[texture(18)]]) {
+                           texture2d<half> albedo [[texture(10)]], texture2d<half> source [[texture(18)]]) {
+    float2 cell = float2(dfdx(input.uv.x), dfdy(input.uv.y));
     float2 uv = (floor(input.uv / frame.sampling.xy) + 0.5f) * frame.sampling.xy;
     half4 pigment = albedo.sample(texel, uv, level(0));
     uint tag = uint(round(pigment.w * 255.h));
     float roughness = float(tag & 63u) / 63.f, metal = float((tag >> 6) & 1u);
-    if (roughness >= 0.58f) return 0.h;
+    if (roughness >= 0.58f) return {};
     float sample = depth.sample(texel, uv, level(0));
     float3 point = positionAt(uv, sample, view);
     float distance = length(point);
-    if (sample <= 0.f || distance >= 40.f) return 0.h;
+    if (sample <= 0.f || distance >= 40.f) return {};
     half4 surface = geometry.sample(texel, uv, level(0));
-    if (!matchesTerrain(surface.w, distance)) return 0.h;
+    if (!matchesTerrain(surface.w, distance)) return {};
     float3 normal = blockShadowing ? octDecode(float2(surface.xy)) : normalize(float3(surface.xyz));
     if (dot(normal, point) > 0.f) normal = -normal;
     float3 incident = normalize(point);
@@ -768,25 +865,95 @@ fragment half4 traceMirror(ScreenPosition input [[stage_in]], constant View &vie
     float fresnel = mix(mix(0.04f, 0.8f, metal), 1.f, powr(facing, 5.f));
     float amount = (1.f - smoothstep(24.f, 40.f, distance)) * (1.f - smoothstep(0.32f, 0.58f, roughness));
     amount *= (0.56f + 0.18f * puddle) * (fresnel + puddle * 0.12f) * light.look.material.z;
-    if (amount < 0.5f / 255.f) return 0.h; // the target would round it away
-    float3 direction = reflect(incident, normal);
-    uint index = uint(frame.sampling.z);
-    float2 dither = float2(blueNoise.read((uint2(input.position.xy) + uint2(index * 37u, index * 73u)) & 127u).rg);
-    float3 tangent = normalize(cross(abs(normal.y) > 0.95f ? float3(1,0,0) : float3(0,1,0), normal));
-    float3 perturb = tangent * (dither.x - 0.5f) + cross(normal, tangent) * (dither.y - 0.5f);
-    direction = normalize(direction + perturb * roughness * roughness * 0.9f);
-    if (dot(direction, normal) <= 0.f) return 0.h;
-    float3 origin = view.eyeTime.xyz + point + normal * 0.008f;
-    half4 layers = traceOptics(ray(origin, direction, 0.01f, 48.f), view.eyeTime.xyz, scene, bases, atlas, lightmap, table,
-                               models, materials, modelTable, bounds, false);
+    if (amount < 0.5f / 255.f) return {}; // the target would round it away
+    // Each pixel follows the ray through another one of those it covers. Together they also find what is thinner than one of them.
+    // The ray starts there if that shows the same face of a block. Behind its edge it could start inside of another one. Where a
+    // texture has steep relief, the face is not clear.
+    float2 within = fract(floor(input.position.xy) * float2(0.7548776662f, 0.5698402910f)
+                        + floor(input.position.yx) * float2(0.5698402910f, 0.7548776662f)) - 0.5f;
+    float2 beside = (floor((input.uv + within * cell) / frame.sampling.xy) + 0.5f) * frame.sampling.xy;
+    float3 place = positionAt(beside, depth.sample(texel, beside, level(0)), view), face = trunc(normal * 1.05f);
+    half4 other = geometry.sample(texel, beside, level(0));
+    float3 upright = blockShadowing ? octDecode(float2(other.xy)) : normalize(float3(other.xyz));
+    bool same = abs(dot(upright, face)) > 0.95f && abs(dot(place - point, face)) < 0.002f;
+    float3 spot = same ? place : point, direction = reflect(normalize(place), normal);
+    // One that leaves the face does not meet it again. It starts just in front of the place, not inside of what stands there.
+    bool leaves = dot(direction, face) > 0.f;
+    float3 origin = view.eyeTime.xyz + spot * (leaves ? 0.9999f : 1.f) + normal * 0.008f;
+    Seen seen = traceOptics(ray(origin, direction, leaves ? 0.f : 0.01f, 48.f), view.eyeTime.xyz, scene, bases, atlas, lightmap,
+                            table, models, materials, modelTable, bounds, false);
+    half4 layers = seen.layers;
     half3 mirror = layers.rgb;
+    half brightness = 1.h;
     if (layers.a < 1.h) {
         float3 haze = otherWorld && !light.haze.w ? nonOverworldSky(direction, light, false) : light.haze.rgb * light.haze.rgb;
         float3 overcast = light.haze.w ? mix(haze, skyLight(direction.y, dot(direction, light.sun.xyz), light), light.sun.w) : haze;
-        half brightness = saturate(2.5h * brightest(source.sample(texel, uv, level(0)).rgb));
+        brightness = saturate(2.5h * brightest(source.sample(texel, uv, level(0)).rgb));
         mirror += half3(sqrt(mix(haze, overcast, saturate(direction.y)))) * (brightness * (1.h - layers.a));
     }
-    return half4(mirror * mix(half3(1), sqrt(pigment.rgb), half(metal)), half(saturate(amount)));
+    if (layers.a < 0.5h) seen.distance = skyDistance + 1000.f * float(brightness);
+    return {half4(mirror, half(max(1.f / (1.f + seen.distance), 1.f / 255.f))),
+            half4(half3(spot + direction * seen.distance), half(saturate(amount)))};
+}
+
+// Blurs the reflections along one axis of the screen by as much as the surface is rough, first across and then upright. A
+// sample counts for the directions it stands for, if they are within the lobe of the pixel. So reflections are sharp where
+// something touches the surface and get softer from there on, without any noise.
+fragment half4 softenMirror(ScreenPosition input [[stage_in]], constant View &view [[buffer(0)]],
+                            constant LightFrame &frame [[buffer(2)]], constant int2 &axis [[buffer(3)]],
+                            depth2d<float> depth [[texture(1)]], texture2d<half, access::read> mirrors [[texture(5)]],
+                            texture2d<half, access::read> places [[texture(6)]], texture2d<half> geometry [[texture(9)]],
+                            texture2d<half> albedo [[texture(10)]]) {
+    int2 pixel = int2(input.position.xy);
+    half4 center = mirrors.read(uint2(pixel));
+    if (center.a == 0.h) return 0.h;
+    int2 size = int2(mirrors.get_width(), mirrors.get_height());
+    float2 uv = (floor(input.uv / frame.sampling.xy) + 0.5f) * frame.sampling.xy;
+    float roughness = float(uint(round(albedo.sample(texel, uv, level(0)).w * 255.h)) & 63u) / 63.f, lobe = 0.45f * roughness * roughness;
+    float3 ahead = normalize(positionAt(uv, 1.f, view)), next = normalize(positionAt(uv + float2(axis) / float2(size), 1.f, view));
+    // By how much the reflection turns from one pixel to the next.
+    float turn = length(next - ahead);
+    if (1.5f * lobe > turn && center.a < 0.97h) {
+        float3 point = positionAt(uv, depth.sample(texel, uv, level(0)), view);
+        half4 surface = geometry.sample(texel, uv, level(0));
+        float3 normal = blockShadowing ? octDecode(float2(surface.xy)) : normalize(float3(surface.xyz));
+        if (dot(normal, ahead) > 0.f) normal = -normal;
+        float3 mirror = reflect(ahead, normal);
+        float sky = length(float3(places.read(uint2(pixel)).xyz) - point) - skyDistance;
+        // How far the next pixel is on the same plane.
+        float3 shift = next * (dot(point, normal) / min(dot(next, normal), -1.e-3f)) - point;
+        // The lobe spreads along the surface and never gets below it. So directions are compared where they are as high above it
+        // as the one of the mirror.
+        float move = length(shift), height = dot(mirror, normal);
+        turn = move / length(point);
+        auto angle = [&](float distance) { return move / max(distance, 1.e-3f) + turn; };
+        // What the pixel shows itself hides all that is further away, except beside it.
+        float own = angle(1.f / float(center.a) - 1.f), total = own, closeness = float(center.a) * total;
+        float3 sum = float3(center.rgb * center.rgb) * total;
+        // Further out, a sample stands for more of the pixels around it.
+        constexpr int offsets[] = {1, 2, 4, 7, 11};
+        constexpr float spans[] = {1.f, 1.5f, 2.5f, 3.5f, 3.5f};
+        for (uint index = 0; index < 5 && float(offsets[index]) * own < 1.5f * lobe; ++index) {
+            for (int side = -1; side <= 1; side += 2) {
+                int2 other = pixel + axis * (side * offsets[index]);
+                half4 color = all(other >= 0) && all(other < size) ? mirrors.read(uint2(other)) : 0.h;
+                if (color.a == 0.h) continue;
+                float3 toward = float3(places.read(uint2(other)).xyz) - point;
+                float distance = length(toward), rise = dot(toward, normal), width = angle(1.f / float(color.a) - 1.f);
+                if (rise <= 0.f) continue;
+                // How much more of the sky the surface shows here than there. Much darker places do not count.
+                float brighter = min(sky, distance - skyDistance) > -100.f ? max(sky, 0.f) / max(distance - skyDistance, 10.f) : 1.f;
+                // After the first pass a sample may show something closer than what its own ray has met.
+                float gap = max(length(toward * (height / rise) - mirror) * width / angle(distance), float(offsets[index]) * own);
+                float weight = saturate(1.5f - gap / lobe) * saturate(3.f - 2.f * brighter) * width * spans[index];
+                sum += float3(color.rgb * color.rgb) * (weight * brighter * brighter);
+                closeness += float(color.a) * weight;
+                total += weight;
+            }
+        }
+        center = half4(half3(sqrt(sum / total)), half(max(closeness / total, 1.f / 255.f)));
+    }
+    return half4(center.rgb, axis.x ? center.a : places.read(uint2(pixel)).w);
 }
 
 struct TileLight {
@@ -1027,6 +1194,7 @@ fragment LitScene applyLight(ScreenPosition input [[stage_in]], texture2d<half, 
                              texture2d<half, access::read> geometry [[texture(9), function_constant(compositeGuides)]],
                              texture2d<half, access::read> albedo [[texture(10), function_constant(compositeAlbedo)]],
                              texture2d<half> blockShadow [[texture(11), function_constant(blockShadowing)]],
+                             texture2d<half> blockShade [[texture(14), function_constant(blockShadowing)]],
                              texture2d<half> lightmap [[texture(12), function_constant(needsLightmap)]],
                              texture2d<half> casts [[texture(13), function_constant(castShadows)]],
                              depth2d<float, access::read> source [[texture(3)]]) {
@@ -1036,7 +1204,13 @@ fragment LitScene applyLight(ScreenPosition input [[stage_in]], texture2d<half, 
     half surfaceAlpha = previous.a;
     float4 position = view.inverse * float4(input.uv * float2(2, -2) + float2(-1, 1), depth, 1);
     float inverseW = position.w;
-    if (depth <= 0.f || inverseW * frame.sampling.w <= 1.f) return litScene(previous.rgb, depth);
+    // The rays only get to what is within some distance of the eye, which is more than the depth except in the middle of the screen.
+    auto within = [&](float range) { return length_squared(position.xyz) < range * range * inverseW * inverseW; };
+    // The alpha of the terrain within reach holds its block light.
+    bool hasBlockShadows = blockShadowing && surfaceAlpha > 0.h && surfaceAlpha < emissiveAlpha && within(Lamps::reach)
+                        && (light.surface.z & Field::emission) && shadowState[4u * shadowInfo.x + shadowSeen] == shadowInfo.y;
+    bool beyond = !within(max(frame.sampling.w - 0.25f, 0.f)); // the eye may have moved a bit since then
+    if (depth <= 0.f || (beyond && !hasBlockShadows)) return litScene(previous.rgb, depth);
     // Where this point was when the light was last traced, and its reciprocal depth there.
     float2 uv = input.uv;
     float tracedW = inverseW;
@@ -1048,26 +1222,23 @@ fragment LitScene applyLight(ScreenPosition input [[stage_in]], texture2d<half, 
     half4 fullSurf = 0;
     bool hasFullSurf = false;
     half placedVisibility = 1.h;
-    bool hasBlockShadows = blockShadowing && (light.surface.z & Field::emission) && shadowState[6u + shadowInfo.x] == shadowInfo.y;
-    // The alpha of the terrain up to 24 blocks away holds its block light.
-    if (hasBlockShadows && inverseW * 24.f > 1.f && surfaceAlpha > 0.h && surfaceAlpha < emissiveAlpha) {
-        half4 vis = blockShadow.gather(smoothEdge, uv);
-        float fullDist = length(position.xyz) / max(inverseW, 1.e-6f);
-        if (any(vis < 0.998h) && fullDist < 24.f) {
-            float2 position = uv * float2(blockShadow.get_width(), blockShadow.get_height());
-            half4 depths = blockShadow.gather(smoothEdge, uv, int2(0), component::y);
-            half visible = mix(1.h, upsampleShadow(vis, depths, position, 1.f / max(tracedW, 1.e-6f)), half(1.f - smoothstep(20.f, 24.f, fullDist)));
-            if (visible < 0.998h) {
-                float skylight = otherWorld ? 0.f : dynamicLight ? float(receiver.read(fullPix).r) : unpackLightLevels(geometry.read(fullPix).z).y;
-                placedVisibility = visible;
-                half3 lit = sampleLighting(lightmap, float(surfaceAlpha / blockAlphaScale), skylight);
-                half3 dark = sampleLighting(lightmap, 0.f, skylight);
-                half3 full = lit * lit, ambient = dark * dark;
-                half3 ratio = (ambient + visible * max(full - ambient, 0.h)) / max(full, half3(1.e-4h));
-                previous.rgb *= sqrt(saturate(ratio));
-            }
+    if (hasBlockShadows) {
+        half2 smooth = blockShadow.sample(smoothEdge, uv, level(0)).rg;
+        placedVisibility = smooth.x;
+        float eyeDepth = 1.f / max(tracedW, 1.e-6f);
+        if (smooth.x < 0.998h && abs(float(smooth.y) * float(Lamps::reach) - eyeDepth) <= 0.0125f * eyeDepth + 0.01f) {
+            previous.rgb *= blockShade.sample(smoothEdge, uv, level(0)).rgb;
+        } else if (smooth.x < 0.998h) {
+            // On the edge of a surface the samples around the place have other depths.
+            half4 shares = surfaceShares(blockShadow.gather(smoothEdge, uv, int2(0), component::y),
+                                         uv * float2(blockShadow.get_width(), blockShadow.get_height()), eyeDepth);
+            placedVisibility = dot(blockShadow.gather(smoothEdge, uv), shares);
+            previous.rgb *= half3(dot(blockShade.gather(smoothEdge, uv), shares),
+                                  dot(blockShade.gather(smoothEdge, uv, int2(0), component::y), shares),
+                                  dot(blockShade.gather(smoothEdge, uv, int2(0), component::z), shares));
         }
     }
+    if (beyond) return litScene(previous.rgb, depth);
     half4 bounce = history.sample(smoothEdge, uv, level(0));
     float tolerance = 0.04f + 0.035f * tracedW;
     bool edge = (nativeSvgf && bounce.r < 0.h)
@@ -1076,7 +1247,7 @@ fragment LitScene applyLight(ScreenPosition input [[stage_in]], texture2d<half, 
     half4 edgeLight = 0.h;
     half edgeWeight = 0.h;
     bool direct = frame.progress.z & directLight;
-    if (nativeSvgf && edge && inverseW * 24.5f > 1.f) {
+    if (nativeSvgf && edge && within(24.5f)) {
         // Weigh the four samples around the pixel by how well they match its depth and normal.
         float2 size = float2(history.get_width(), history.get_height()), corner = floor(uv * size - 0.5f) + 0.5f;
         half2 far = half2(uv * size - corner);
@@ -1171,7 +1342,7 @@ fragment LitScene applyLight(ScreenPosition input [[stage_in]], texture2d<half, 
             half4 lamp = half4(lights.gba, level);
             half day = sky * half(light.sunlight.w);
             color = fillShadow(color, ambient, shadowFill(lamp, level, surfaceAlpha / blockAlphaScale, day));
-            color = illuminateSurface(color, ambient, lampContribution(delta, pigment, lamp, existing, day, 1.h));
+            color = illuminateSurface(color, ambient, lampContribution(delta, pigment, lamp, existing, day));
         }
     } else if (lit && surfaceAlpha > emissiveAlpha) {
         // Entity passes do not write the terrain material buffer.
@@ -1188,11 +1359,11 @@ fragment LitScene applyLight(ScreenPosition input [[stage_in]], texture2d<half, 
             ? half3(0.56h, 0.50h, 0.40h) * half(light.moonlight.w * 0.85f)
             : half3(0.66h, 0.58h, 0.45h) * half(0.13f + 0.87f * light.sunlight.w) * half(smoothstep(0.015f, 0.06f, light.sun.y));
         half4 lamp = lit ? half4(lights.gba, brightest(lights.gba)) : half4(0.h);
-        if (blockLights && (light.surface.z & Field::emission) && inverseW * 24.f > 1.f) {
+        if (blockLights && (light.surface.z & Field::emission) && inverseW * float(Lamps::reach) > 1.f) {
             float eyeD = 1.f / max(inverseW, 1.e-6f);
             float3 relative = position.xyz * eyeD;
             float fullDist = length(relative);
-            if (fullDist < 24.f) {
+            if (fullDist < Lamps::reach) {
                 float3 normal = -relative / max(fullDist, 1.e-4f);
                 if (compositeGuides) {
                     if (!hasFullSurf) {
@@ -1205,7 +1376,7 @@ fragment LitScene applyLight(ScreenPosition input [[stage_in]], texture2d<half, 
                         if (dot(normal, relative) > 0.f) normal = -normal;
                     }
                 }
-                half4 placed = blockLight(view.eyeTime.xyz + relative, normal, light, field) * placedVisibility;
+                half4 placed = blockLight(view.eyeTime.xyz + relative, normal, light, field) * (placedVisibility * half(lampRange(relative)));
                 if (placed.w > lamp.w) lamp = placed;
             }
         }
@@ -1214,22 +1385,24 @@ fragment LitScene applyLight(ScreenPosition input [[stage_in]], texture2d<half, 
             half3 base = sampleLighting(lightmap, 0.f, sky);
             half3 bright = sampleLighting(lightmap, lamp.w, sky);
             half3 delta = max(bright * bright - base * base, 0.h);
-            share = skyShare(base * base, lampContribution(delta, half3(1.h), lamp, 0.h, sky * daylight, 1.h));
+            share = skyShare(base * base, lampContribution(delta, half3(1.h), lamp, 0.h, sky * daylight));
         }
         // The stored color already contains both sources. Account for the
         // directional fraction and its reduced contrast under local light.
         half3 filled = shadowFill(lamp, lamp.w, 0.h, sky * daylight);
         color *= 1.h - shadow * lights.r * share * share * (1.h - filled);
     }
+    bool known = multiBounce && surfaceAlpha <= emissiveAlpha && any(bounce.gba > 0.h);
+    half4 surface = known || (glossy && mirror.a > 0.h) ? albedo.read(fullPix) : 0.h;
     if (indirectLight) {
         half3 pigment = previous.rgb / max(0.5h, 1.4h * peak);
-        half3 response = 1.4h * pigment * pigment;
-        if (multiBounce && any(bounce.gba > 0.h)) {
-            if (surfaceAlpha <= emissiveAlpha) response = albedo.read(fullPix).rgb;
-        }
-        color += bounce.gba * response * saturate(1.h - color);
+        color += bounce.gba * (known ? surface.rgb : 1.4h * pigment * pigment) * saturate(1.h - color);
     }
-    if (glossy) color = mix(color, mirror.rgb * mirror.rgb, mirror.a);
+    if (glossy) {
+        // Metals color what they reflect.
+        bool metal = (uint(round(surface.w * 255.h)) >> 6) & 1u;
+        color = mix(color, mirror.rgb * mirror.rgb * (metal ? surface.rgb : half3(1.h)), mirror.a);
+    }
     return litScene(sqrt(saturate(color)), depth);
 }
 
@@ -1308,11 +1481,11 @@ kernel void integrateFog(depth2d<float> shadows [[texture(0)]], depth2d<float> m
             float warmBias = saturate((light.haze.r - light.haze.b * 0.7f) * 2.5f + 0.35f);
             scatter = base * mix(float3(0.76f, 0.72f, 0.78f), float3(1.24f, 0.95f, 0.76f), heatLayer * warmBias);
         }
-        if (!wet && light.haze.w && distance < light.fieldOrigin.w) {
+        if (!wet && light.haze.w && light.fieldOrigin.w > 0.f && distance < float(fieldSize.x)) {
             float2 column = world.xz - light.fieldOrigin.xz;
-            float2 border = min(column, light.fieldOrigin.w - column);
+            float2 border = min(column, float(fieldSize.x) - column);
             float weight = smoothstep(0.f, 5.f, min(border.x, border.y));
-            float height = roof.sample(smoothEdge, column / light.fieldOrigin.w, level(0)).r;
+            float height = roof.sample(repeatLinear, world.xz / float(fieldSize.x), level(0)).r;
             scatter *= 1.f - 0.92f * weight * smoothstep(0.f, 6.f, height - world.y);
         }
         if ((light.sunlight.w > 0.01f || moonActive) && light.settings.y && light.haze.w) {
@@ -1339,18 +1512,18 @@ kernel void integrateFog(depth2d<float> shadows [[texture(0)]], depth2d<float> m
                 scatter += beam;
             }
         }
-        if (distance < 24.f && (light.surface.y & Feature::coloredBlocks)) {
-            half4 lamp = blockLight(world, float3(0), light, field);
+        if (distance < Lamps::reach && (light.surface.y & Feature::coloredBlocks)) {
+            half4 lamp = blockLight(world, float3(0), light, field) * half(lampRange(point));
             float lampGain = (!light.haze.w && light.climate.x <= 0.5f) ? 1.45f : 3.8f;
             scatter += lampGain * float3(lamp.rgb * lamp.rgb);
         }
         if (sources.fogMask && distance < light.localRange) {
-            float3 cell = world - light.fieldOrigin.xyz;
-            float3 edge = min(cell, light.fieldOrigin.w - cell);
+            float3 cell = world - light.fieldOrigin.xyz - float3(coreInset);
+            float3 edge = min(cell, float(coreSide) - cell);
             float border = min(edge.x, min(edge.y, edge.z));
             if (border > 0.f) {
                 uint3 coords = uint3(cell);
-                uint2 address = uint2(coords.x + coords.z * uint(light.fieldOrigin.w), coords.y);
+                uint2 address = uint2(coords.x + coords.z * coreSide, coords.y);
                 uint mask = uint(round(lamps.read(address).a * 255.h)) & sources.fogMask;
                 float fade = smoothstep(0.f, 3.f, border);
                 while (mask) {

@@ -1,7 +1,7 @@
 #pragma once
 
 struct Irradiance {
-    static constexpr uint count = LightField::side / 2;
+    static constexpr uint count = LightField::core / 2;
     static constexpr uint tile = 6;
     struct ProbeParams {
         simd_float4 prevOrigin, camera;
@@ -54,7 +54,7 @@ struct Irradiance {
         if (move || changed) {
             previous = lights;
             if (localTable && sources.count && field.cells) {
-                constexpr uint side = LightField::side;
+                constexpr uint side = LightField::core;
                 if (!lamps) lamps = target(MTLPixelFormatRGBA8Unorm, side * side, side);
                 auto encoder = screenPass(command, @"Nacre secondary lamp visibility", lampPipeline, {lamps});
                 constants<MTLRenderStageFragment>(light, 5);
