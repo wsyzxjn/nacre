@@ -106,7 +106,7 @@ int main(int argc, char **argv) {
             @"tabulateTone", @"resolveScreen", @"resolve", @"restoreTerrain",
             @"dispatchDistant", @"emitDistant", @"emitMountain", @"shadeDistant", @"compositeDistant",
             @"skyTransmittance", @"skyMultipleScattering", @"skyRadiance", @"skyAerial", @"mapEndVeils",
-            @"coverage", @"spreadLight", @"modelBounds"
+            @"coverage", @"spreadLight", @"modelBounds", @"castModel", @"cutModel"
         ];
         uint checked = 0;
         for (const auto &profile : profiles) {
@@ -151,6 +151,15 @@ int main(int argc, char **argv) {
                 if (!specialize(library, name, values, profile.name)) return 6;
                 ++checked;
             }
+            // Water that gets its bottom back, among entities and without them.
+            [values setConstantValue:&effects type:MTLDataTypeUInt atIndex:7];
+            [values setConstantValue:&on type:MTLDataTypeBool atIndex:14];
+            for (uint among = 0; among < 2; ++among) {
+                [values setConstantValue:among ? &on : &off type:MTLDataTypeBool atIndex:8];
+                if (!specialize(library, @"repeatLake", values, profile.name)) return 6;
+                ++checked;
+            }
+            [values setConstantValue:&submerged type:MTLDataTypeUInt atIndex:7];
             // Before the first ray scene is published, water and glass share a raster-only pass.
             uint fullRate = 0;
             [values setConstantValue:&off type:MTLDataTypeBool atIndex:0];

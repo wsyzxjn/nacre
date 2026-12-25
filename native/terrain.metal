@@ -2268,6 +2268,36 @@ kernel void modelBounds(device const ModelMaterial *materials [[buffer(0)]],
     if (!lane) bounds.reflection = {mirrorLow - 0.001f, mirrorHigh + 0.001f};
 }
 
+// The entities around the eye as the sun sees them.
+constant float outlineZoom = 8.f;
+struct CasterPoint {
+    float4 position [[position]];
+    float2 uv;
+    half alpha;
+    uint index [[flat]];
+};
+
+vertex CasterPoint castModel(uint corner [[vertex_id]], uint index [[instance_id]], device const ModelMaterial *materials [[buffer(0)]],
+                             constant float4x4 &sunView [[buffer(1)]]) {
+    ModelVertex point = materials[index].vertices[corner];
+    float3 place = (sunView * float4(point.position, 1.f)).xyz;
+    return {float4((place.xy - sunView[3].xy) * outlineZoom, place.z, 1.f), float2(point.uv), as_type<uchar4>(point.color).a / 255.h, index};
+}
+
+fragment void cutModel(CasterPoint input [[stage_in]], device const ModelMaterial *materials [[buffer(0)]]) {
+    if (materials[input.index].image.sample(texel, input.uv, level(0)).a * input.alpha < 0.5h) discard_fragment();
+}
+
+// Whether entities keep the sun from a place on its map: 0 if they do not, 1 if they do, and -1 where only a ray can tell, next
+// to their outline and far from the eye.
+inline int modelCover(float3 place, constant ModelBounds &bounds, depth2d<float> outline, constant Environment &light) {
+    if (!shadowed(place.xy, bounds)) return 0;
+    float2 around = (place.xy - light.light[3].xy) * outlineZoom;
+    if (any(abs(around) > 0.99f)) return -1;
+    float4 gap = 320.f * (outline.gather(lightSampler, around * float2(0.5f, -0.5f) + 0.5f) - place.z); // in blocks
+    return all(gap < -0.04f) ? 0 : all(gap > 0.04f && gap < 40.f) ? 1 : -1;
+}
+
 inline bool crosses(ray path, constant ModelBox &bounds) {
     if (bounds.low.x > bounds.high.x) return false;
     float3 inverse = 1.f / copysign(max(abs(path.direction), 1.e-8f), path.direction);
@@ -2301,16 +2331,41 @@ bool modelCutout(uint geometry [[geometry_id]], uint primitive [[primitive_id]],
     return (materials[geometry].channels & channel) && modelSample(materials[geometry], primitive, barycentric).opacity >= 0.5h;
 }
 
-inline float modelShadow(float3 origin, float3 sun, float2 projected, float distance, primitive_acceleration_structure models,
-                         ModelTable functions, constant ModelBounds &bounds) {
-    if (distance >= 48.f || !shadowed(projected, bounds)) return 0;
-    ray path(origin, sun, 0.012f, 40.f);
-    intersector<triangle_data> tracer;
-    tracer.assume_geometry_type(geometry_type::triangle);
-    tracer.accept_any_intersection(true);
-    uint channel = shadowModel;
-    if (tracer.intersect(path, models, functions, channel).type == intersection_type::none) return 0;
-    return 1.f - smoothstep(36.f, 48.f, distance);
+inline float modelShadow(float3 origin, float3 sun, float distance, constant Environment &light, depth2d<float> outline,
+                         primitive_acceleration_structure models, ModelTable functions, constant ModelBounds &bounds) {
+    int cover = distance < 48.f ? modelCover((light.light * float4(origin, 1.f)).xyz, bounds, outline, light) : 0;
+    if (cover < 0) {
+        ray path(origin, sun, 0.012f, 40.f);
+        intersector<triangle_data> tracer;
+        tracer.assume_geometry_type(geometry_type::triangle);
+        tracer.accept_any_intersection(true);
+        uint channel = shadowModel;
+        cover = tracer.intersect(path, models, functions, channel).type != intersection_type::none;
+    }
+    return cover ? 1.f - smoothstep(36.f, 48.f, distance) : 0.f;
+}
+
+// How much light entities keep from a point on the water that they cover.
+inline half modelShade(float cast, float3 origin, float distance, half skylight, float2 pixel, constant Environment &light,
+                       depth2d<float> shadows, texture2d<half, access::read> blueNoise) {
+    float turn = float(blueNoise.read(uint2(pixel) & 127u).r) * 6.2831853f;
+    float visible = sunlight(shadows, (light.light * float4(origin, 1.f)).xyz, distance, light.look.lighting.z, turn);
+    return half(cast * visible * (light.sun.y < 0.f ? light.moonlight.w * 0.72f : light.sunlight.w)) * skylight;
+}
+
+inline bool castsLight(constant Environment &light) {
+    return light.sun.y > 0.015f ? light.sunlight.w > 0.01f : light.sun.y < -0.015f && light.moonlight.w > 0.01f;
+}
+
+// What that leaves of the light from below.
+inline half3 shadeWater(half shade, half blocklight, constant Environment &light) {
+    bool moon = light.sun.y < 0.f;
+    half3 shadow = shade * (moon ? half3(0.56h, 0.50h, 0.40h) : half3(0.66h, 0.58h, 0.45h));
+    if (blocklight > 0.01h) {
+        half4 lamp = half4(half3(1.h, 0.70h, 0.36h) * blocklight, blocklight);
+        shadow /= 1.h + blockShadowWash(lamp, moon, half(light.sunlight.w), half(light.moonlight.w));
+    }
+    return 1.h - shadow;
 }
 
 // What a ray sees through glass and the like, and how far away the layer is that makes up most of it.
@@ -2369,38 +2424,48 @@ inline Seen traceOptics(ray path, float3 eye, instance_acceleration_structure sc
 }
 
 constant bool useRays [[function_constant(0)]];
+constant bool submergedView = (effects & Feature::submergedView) != 0;
 constant bool tintedOptics = refractive && compositeGuides;
+constant bool noted = !submergedView;
+constant bool needsUnlit = refractive || noted;
 constant uint rate [[function_constant(2)]];
 constant bool waterOnly [[function_constant(10)]];
 
 // Glass and water leave this alpha behind. Whatever lies below them has been drawn already.
 constant half veil = 254.h / 255.h;
 
-// The scene comes from before the local lighting. What that light changes at this pixel stands in for what it
-// changes at the place seen through the surface, weighed by how much the two of them reflect.
-inline half3 transmittedScene(float3 point, float3 direction, float range, float surfaceDepth,
-                              half4 covered, uint2 here, constant View &view, texture2d<half> scene,
-                              texture2d<half> albedo, depth2d<float, access::read> depth, bool checkDepth) {
-    half3 initial = covered.rgb;
+// Where a bent ray ends up in the opaque image. Nothing is known outside the screen, in front of the surface or far behind the
+// end of the ray, and less and less toward the border of the screen.
+struct Behind { half3 color, tint; half share; };
+
+inline Behind sceneBehind(float3 point, float3 direction, float range, float surfaceDepth, constant View &view, texture2d<half> scene,
+                          texture2d<half> albedo, depth2d<float, access::read> depth, bool checkDepth) {
+    Behind result = {0.h, 1.h, 0.h};
     float4 clip = view.clip * float4(point + direction * range, 1);
-    if (clip.w < 0.01f || covered.a <= veil) return initial;
     float2 projected = clip.xy / clip.w;
     float edge = max(abs(projected.x), abs(projected.y));
-    if (edge >= 1.f) return initial;
+    if (clip.w < 0.01f || edge >= 1.f) return result;
     float2 uv = projected * float2(0.5f, -0.5f) + 0.5f;
     if (checkDepth) {
         uint2 pixel = min(uint2(uv * float2(depth.get_width(), depth.get_height())),
                           uint2(depth.get_width(), depth.get_height()) - 1);
         float behind = depth.read(pixel);
-        if (behind >= surfaceDepth || behind > clip.z / clip.w * 1.45f) return initial;
+        if (behind >= surfaceDepth || behind > clip.z / clip.w * 1.45f) return result;
     }
-    half3 sample = scene.sample(texel, uv, level(0)).rgb, before = scene.read(here).rgb;
-    if (any(initial != before)) {
-        half3 change = initial * initial - before * before;
-        if (compositeGuides) change *= (albedo.sample(texel, uv, level(0)).rgb + 0.01h) / (albedo.read(here).rgb + 0.01h);
-        sample = sqrt(max(sample * sample + change, 0.h));
-    }
-    return mix(sample, initial, half(smoothstep(0.84f, 1.f, edge)));
+    result.color = scene.sample(texel, uv, level(0)).rgb;
+    if (compositeGuides) result.tint = albedo.sample(texel, uv, level(0)).rgb + 0.01h;
+    result.share = half(1.f - smoothstep(0.84f, 1.f, edge));
+    return result;
+}
+
+// The scene comes from before the local lighting. What that light changes at this pixel stands in for what it
+// changes at the place seen through the surface, weighed by how much the two of them reflect.
+inline half3 transmittedScene(Behind behind, half4 covered, half3 plain, half3 tint) {
+    half3 initial = covered.rgb, sample = behind.color;
+    if (behind.share == 0.h || covered.a <= veil) return initial;
+    if (any(initial != plain))
+        sample = sqrt(max(sample * sample + (initial * initial - plain * plain) * behind.tint / tint, 0.h));
+    return mix(initial, sample, behind.share);
 }
 
 constant float4 waveX = float4(4.2f, 1.3f, -5.1f, 8.1f);
@@ -2488,67 +2553,90 @@ inline float3 dispersedFocus(float2 bottom, float surfaceY, float depth, float t
     return split.y <= 0.1f ? split.y : mix(float3(split.y), split, fringe.z * (1.f - smoothstep(fringe.x, fringe.y, distance)));
 }
 
-constant bool submergedView = (effects & Feature::submergedView) != 0;
+// Where the rays of all pixels meet, relative to the eye. Walking sways the view by up to a tenth of a block. Close to water
+// that is more than a texel of the bottom.
+inline float3 viewCenter(constant View &view) {
+    return view.inverse[2].xyz / view.inverse[2].w;
+}
 
+// The eye of each view is its center here.
 struct WaterTurns {
     // From this screen to that of the last frame, the one before it, and so on.
     float4x4 origins[8];
     // To the last one for whatever lies far behind the surface.
     float4x4 remote;
-    // The projection of the last frame around its eye.
-    float4x4 clip;
     // From a pixel to its direction in the world, now and in the last frame.
     float3x3 directions, before;
     float3 shift;
     float scale;
     uint count, first, row;
+    // Whether the images that are being drawn leave out the bottom, which moves against the surface as the eye does.
+    uint parted;
 };
 
-constant bool bentLight = refractive && !submergedView;
+constant half3 brightness = half3(0.2126h, 0.7152h, 0.0722h);
 
 struct WaterColor {
     half4 color [[color(0)]];
     // The water alone, before anything is drawn in front of it, with its depth on a logarithmic scale.
     half4 record [[color(1)]];
-    // Twice the slope of the wave, or -1 where the surface is not level.
-    half2 slope [[color(2), function_constant(bentLight)]];
+    // How the bottom gets back into it: twice the slope of the wave, or -1 if it is in there, then the light from rays on the
+    // bottom behind the pixel, see recordRays, and half the share of the bottom that the surface shows.
+    half4 note [[color(2), function_constant(noted)]];
 };
 
 inline float depthCode(float depth) {
     return log2(1.f + 8191.f * depth) / 13.f;
 }
 
-inline WaterColor waterColor(half3 color, float depth, half2 slope = -1.h) {
+inline WaterColor waterColor(half3 color, float depth, half4 note = -1.h) {
     WaterColor result;
     result.color = half4(color, veil);
     result.record = half4(color, half(depthCode(depth)));
-    if (bentLight) result.slope = slope;
+    if (noted) result.note = note;
     return result;
 }
 
 // Leaves the record as it is.
-inline WaterColor besideWater(half4 color, half4 record, half2 slope) {
+inline WaterColor besideWater(half4 color, half4 record, half4 note) {
     WaterColor result;
     result.color = color;
     result.record = record;
-    if (bentLight) result.slope = slope;
+    if (noted) result.note = note;
     return result;
+}
+
+inline uint turnOf(float2 place, constant WaterTurns &turns) {
+    uint2 cell = uint2(int2(floor(place)) + (24 << 20));
+    return cell.x + cell.y * turns.row + turns.first;
 }
 
 // Which turn a quad of pixels has. The surface is divided by direction, so its cells stay in place as the view turns. Fixed
 // to the screen, a cell would pass its turn on to places that just had one and leave out others.
-inline uint waterCell(float2 pixel, constant float3x3 &directions, constant WaterTurns &turns) {
-    float3 toward = directions * float3(2.f * floor(0.5f * pixel) + 1.f, 1.f), size = abs(toward);
+inline uint waterCell(float3 toward, constant WaterTurns &turns) {
+    float3 size = abs(toward);
     float most = max(size.x, max(size.y, size.z));
     float2 side = size.x == most ? toward.yz : size.y == most ? toward.xz : toward.xy;
-    uint2 cell = uint2(int2(floor(side / most * turns.scale)) + (24 << 10));
-    return cell.x + cell.y * turns.row + turns.first;
+    return turnOf(side / most * turns.scale, turns);
 }
 
-// How far light travels under water to reach the surface at a pixel, from the depth of what lies behind it.
+// Near water passes from one direction to the next as the eye moves, and would leave out its turn in the same way. If it is
+// level, its cells are squares on the surface instead, which all cover about the same number of pixels. Their sides are powers
+// of two, so that they stay in place when the field of view changes.
+inline uint levelCell(float3 toward, float3 face, float height, float2 center, constant WaterTurns &turns) {
+    float3 spot = toward * (height / dot(face, toward));
+    float square = dot(spot, spot), area = square * sqrt(square) / (abs(height) * turns.scale * turns.scale);
+    return turnOf((spot.xz + center) * exp2(-round(0.5f * log2(area))), turns);
+}
+
+// How much further away than the surface at a pixel that is which lies behind it, as a share of the distance.
+inline float farBehind(float4 clip, float behind, constant View &view) {
+    return max(0.f, clip.w / max(clip.w + view.inverse[2].w * (behind - clip.z), 1.e-6f) - 1.f);
+}
+
+// How far light travels under water to reach the surface.
 inline float waterPath(float4 clip, float distance, float behind, constant View &view, constant Environment &light) {
-    float inverseW = clip.w + view.inverse[2].w * (behind - clip.z);
-    return distance * max(0.f, clip.w / max(inverseW, 1.e-6f) - 1.f) * (2.f - light.look.water.x);
+    return distance * farBehind(clip, behind, view) * (2.f - light.look.water.x);
 }
 
 // What the water leaves of that light, and what it adds.
@@ -2561,7 +2649,7 @@ inline half3 throughWater(half3 below, half3 pigment, half path, constant Enviro
 
 // The slope of a wave as the image of the water records it, and what that makes of its normal.
 inline half2 recordSlope(float3 normal) {
-    return half2(round(clamp(normal.xz / max(normal.y, 0.1f) * 2.f, -0.98f, 0.98f) * 127.f) / 127.f);
+    return half2(clamp(normal.xz / max(normal.y, 0.1f) * 2.f, -0.98f, 0.98f));
 }
 
 inline float3 recordedNormal(half2 slope) {
@@ -2581,12 +2669,17 @@ inline float bentShare(float distance, float3 incident, float path) {
     return (1.f - smoothstep(28.f, 48.f, distance)) * smoothstep(0.055f, 0.3f, -incident.y) * shore;
 }
 
-// Outside the screen, in front of the water or far behind the end of the ray nothing is known.
-inline half3 seenThrough(half3 found, half3 straight, float4 target, float surface, float behind) {
-    float2 place = abs(target.xy / target.w);
-    float edge = max(place.x, place.y);
-    if (target.w < 0.01f || edge >= 1.f || behind >= surface || behind > target.z / target.w * 1.45f) return straight;
-    return mix(found, straight, half(smoothstep(0.84f, 1.f, edge)));
+// The light from rays is not in the opaque image. A single number holds what it adds to a white surface or takes away from it.
+inline half recordRays(half3 lit, half3 plain, half3 tint) {
+    return clamp(0.5h * dot((lit * lit - plain * plain) / tint, brightness), -1.h, 1.h);
+}
+
+// What the surface shows of the bottom. The full shader is more exact. It takes this away from its result, so that repeatLake
+// can put it back in from another place.
+inline half3 seenBelow(half3 plain, half3 tint, Behind bent, half share, half rays, half3 pigment, half path, constant Environment &light) {
+    half3 below = max(plain * plain + 2.h * rays * tint, 0.h);
+    if (refractive) below = mix(below, max(bent.color * bent.color + 2.h * rays * bent.tint, 0.h), bent.share * share);
+    return throughWater(below, pigment, path, light);
 }
 
 // Cells take turns to be shaded. The others repeat the last image of the same place on the surface. Filtering would blur the
@@ -2594,52 +2687,27 @@ inline half3 seenThrough(half3 found, half3 straight, float4 target, float surfa
 // its own and the depth test keeps the rest away from these pixels. For the same reason it must not read the color
 // attachment.
 //
-// As the eye moves, reflections and the bottom shift against the surface. Level water gets the bottom of this frame, and what
-// to take away for that is in the opaque image of the last one. Its reflections may lag, because no cell waits for much
-// longer than Cadence::period. All other water shares less often, so that it lags by no more than about 2.5 pixels.
-constant bool movingEye [[function_constant(14)]];
-constant bool renewBottom = is_function_constant_defined(movingEye) && movingEye && !submergedView;
-constant bool shadeBottom = renewBottom && projectClouds;
-constant bool bendBottom = renewBottom && refractive;
-
-struct Bottom {
-    half3 light;
-    half path; // under water
-    bool known; // unless something hides the water
-};
-
-// The bottom that an opaque image shows by way of the surface at a pixel.
-inline Bottom seenBelow(float4 clip, float3 point, half2 slope, constant float4x4 &toClip, depth2d<float, access::read> depths,
-                        texture2d<half, access::read> image, constant View &view, constant Environment &light) {
-    uint2 pixel = uint2(clip.xy);
-    float distance = length(point), behind = depths.read(pixel);
-    float path = min(waterPath(clip, distance, behind, view, light), 256.f);
-    half3 straight = image.read(pixel).rgb;
-    straight *= straight;
-    if (bendBottom) {
-        float3 ray = point / distance;
-        float4 target = toClip * float4(point + bentReach(ray, recordedNormal(slope), path), 1.f);
-        float2 size = float2(image.get_width(), image.get_height());
-        pixel = uint2(clamp((target.xy / target.w * float2(0.5f, -0.5f) + 0.5f) * size, 0.f, size - 1.f));
-        half3 bent = image.read(pixel).rgb;
-        bent = seenThrough(bent * bent, straight, target, clip.z, depths.read(pixel));
-        straight = mix(straight, bent, half(bentShare(distance, ray, path)));
-    }
-    return {straight, half(path), behind < clip.z};
-}
+// As the eye moves, reflections and the bottom shift against the surface. Then the records of level water leave out the bottom,
+// and every frame adds its own. The reflections may lag, because no cell waits for much longer than Cadence::period. All other
+// water shares less often, so that it lags by no more than about 2.5 pixels.
+constant bool parted [[function_constant(14)]];
+constant bool addBottom = is_function_constant_defined(parted) && parted && !submergedView;
+constant bool tintedBottom = addBottom && tintedOptics;
+constant bool amongEntities = addBottom && useModels;
 
 fragment WaterColor repeatLake(Pixel input [[stage_in]], constant WaterTurns &turns [[buffer(2)]],
-                               constant View &view [[buffer(0), function_constant(renewBottom)]],
-                               constant Environment &light [[buffer(5), function_constant(renewBottom)]],
-                               depth2d<float, access::read> opaqueDepth [[texture(3), function_constant(renewBottom)]],
-                               texture2d<half> lightmap [[texture(4), function_constant(renewBottom)]],
-                               texture2d<half> cloudShade [[texture(8), function_constant(shadeBottom)]],
-                               texture2d<half, access::read> slopes [[texture(9), function_constant(bendBottom)]],
-                               texture2d<half, access::read> unlit [[texture(14), function_constant(renewBottom)]],
-                               depth2d<float, access::read> pastDepth [[texture(15), function_constant(renewBottom)]],
-                               texture2d<half, access::read> pastUnlit [[texture(16), function_constant(renewBottom)]],
-                               texture2d<half, access::read> record [[texture(2)]]) {
-    uint number = waterCell(input.clip.xy, turns.directions, turns);
+                               constant View &view [[buffer(0), function_constant(addBottom)]],
+                               constant Environment &light [[buffer(5), function_constant(addBottom)]],
+                               constant ModelBounds &bounds [[buffer(10), function_constant(amongEntities)]],
+                               texture2d<half, access::read> record [[texture(2)]],
+                               depth2d<float, access::read> opaqueDepth [[texture(3), function_constant(addBottom)]],
+                               texture2d<half> lightmap [[texture(4), function_constant(addBottom)]],
+                               depth2d<float> shadows [[texture(5), function_constant(amongEntities)]],
+                               texture2d<half, access::read> notes [[texture(9), function_constant(addBottom)]],
+                               texture2d<half> albedo [[texture(10), function_constant(tintedBottom)]],
+                               texture2d<half> unlit [[texture(14), function_constant(addBottom)]],
+                               depth2d<float> outline [[texture(15), function_constant(amongEntities)]],
+                               texture2d<half, access::read> blueNoise [[texture(17), function_constant(amongEntities)]]) {
     float2 size = float2(record.get_width(), record.get_height());
     auto onScreen = [&](float2 pixel, float depth) { return float4(pixel / size * float2(2.f, -2.f) + float2(-1.f, 1.f), depth, 1.f); };
     auto toPixel = [&](float4 clip) { return (clip.xy / clip.w * float2(0.5f, -0.5f) + 0.5f) * size; };
@@ -2649,54 +2717,83 @@ fragment WaterColor repeatLake(Pixel input [[stage_in]], constant WaterTurns &tu
     float code = depthCode(projected.z / projected.w);
     float lag = length(last - toPixel(remote));
     uint count = turns.count;
-    // The light of lamps in the hand comes on top of the bottom that this pass can see.
-    bool renew = renewBottom && light.localRange <= 0.f && quad_any(float(count - 1u) * lag > 1.f);
-    float3 face = 0.f;
-    if (renew) {
-        face = normalize(cross(dfdx(input.world), dfdy(input.world)));
-        renew = abs(face.y) > 0.9f;
+    bool level = addBottom && quad_any(float(count - 1u) * lag > 1.f);
+    float3 face = 0.f, center = 0.f, point = 0.f;
+    if (addBottom) {
+        center = view.eyeTime.xyz + viewCenter(view);
+        point = input.world - center;
     }
-    if (!renew) while (count > 1u && float(count - 1u) * lag > 2.45f) count = max(count >> 1u, min(count - 1u, 2u));
+    if (level) {
+        face = normalize(cross(dfdx(input.world), dfdy(input.world)));
+        level = abs(face.y) > 0.9f;
+    }
+    auto cell = [&](float2 pixel, constant float3x3 &directions, float3 shift) {
+        float3 toward = directions * float3(2.f * floor(0.5f * pixel) + 1.f, 1.f);
+        return level ? levelCell(toward, face, dot(face, point + shift), center.xz - shift.xz, turns) : waterCell(toward, turns);
+    };
+    uint number = cell(input.clip.xy, turns.directions, 0.f);
+    // On level water only the reflection lags. Close above it that shifts fast, further down it hardly shows.
+    float limit = level ? 3.f / waterFresnel(abs(dot(face, point)) / length(point)) : 2.45f;
+    while (count > 1u && float(count - 1u) * lag > limit) count = max(count >> 1u, min(count - 1u, 2u));
     uint age = number % count;
     // The nearest pixel of the frame that shaded this place, by way of all those in between. Rounding anew in each of them
     // would add up and fray the edges.
     float2 start = toPixel(turns.origins[max(age, 1u) - 1u] * screen);
     // Beyond the border of its cell, another one may have left something older. Then the closest pixel inside has to do.
     float2 place = last + (0.5f - fract(start));
-    if (waterCell(place, turns.before, turns) != number) {
+    if (cell(place, turns.before, turns.shift) != number) {
         float2 low = 2.f * floor(0.5f * place) - 0.5f, high = low + 3.f;
         float2 beside[4] = {float2(high.x, place.y), float2(low.x, place.y), float2(place.x, high.y), float2(place.x, low.y)};
         for (uint index = 0; index < 4; ++index) {
-            if (waterCell(beside[index], turns.before, turns) != number) continue;
+            if (cell(beside[index], turns.before, turns.shift) != number) continue;
             place = beside[index];
             break;
         }
     }
-    uint2 taken = uint2(clamp(place, 0.f, size - 1.f));
-    half4 kept = record.read(taken);
+    uint2 taken = uint2(clamp(place, 0.f, size - 1.f)), here = uint2(input.clip.xy);
+    half4 kept = record.read(taken), note = addBottom ? notes.read(taken) : half4(-1.h);
     bool same = min(projected.w, remote.w) > 0.f && all(last > 0.f && last < size) && abs(float(kept.a) - code) <= 1.1f / 255.f + fwidth(code);
-    if (!age || !same || !(input.material == 1 || (submergedView && input.material == 15))) discard_fragment();
-    half3 color = kept.rgb;
-    half2 slope = bendBottom ? slopes.read(taken).rg : half2(-1.h);
-    if (renew && (!bendBottom || slope.x > -0.99h)) {
-        // The surface behind the middle of the pixel that is read.
-        float2 middle = float2(taken) + 0.5f;
-        float3 point = input.world - view.eyeTime.xyz, before = turns.before * float3(middle, 1.f);
-        before *= dot(face, point + turns.shift) / dot(face, before);
-        float4 past = turns.clip * float4(before, 1.f);
-        Bottom now = seenBelow(input.clip, point, slope, view.clip, opaqueDepth, unlit, view, light);
-        Bottom was = seenBelow(float4(middle, past.z / past.w, 1.f / past.w), before, slope, turns.clip, pastDepth, pastUnlit, view, light);
-        if (now.known && was.known) {
-            half3 lighting = sampleLighting(lightmap, input.blocklight, input.skylight);
-            half3 pigment = half3(waterBase(input.tint * lighting, light) * float(brightest(lighting)));
-            pigment *= pigment;
-            half share = half(1.f - saturate(waterFresnel(abs(dot(face, point)) / length(point)) * 0.92f * light.look.water.w));
-            if (shadeBottom) share *= half(cloudLight(input.world, float(input.skylight), light, cloudShade));
-            half3 change = throughWater(now.light, pigment, now.path, light) - throughWater(was.light, pigment, was.path, light);
-            color = sqrt(max(color * color + change * share, 0.h));
-        }
+    bool apart = addBottom && note.x > -0.99h;
+    float behind = addBottom ? opaqueDepth.read(here) : 0.f;
+    // What is behind this pixel was behind another one in the last frame. The light on it comes from there.
+    if (apart) {
+        float2 beside = toPixel(turns.origins[0] * onScreen(input.clip.xy, behind));
+        half4 other = all(beside > 0.f && beside < size) ? notes.read(uint2(beside)) : half4(-1.h);
+        same = same && other.x > -0.99h && other.w > 0.h;
+        note.z = other.z;
     }
-    return waterColor(color, input.clip.z, slope);
+    float3 spot = input.world - view.eyeTime.xyz;
+    int cover = 0;
+    if (amongEntities) {
+        // The shadows of entities move, the player's together with the eye. A ray has to look for their outline on the surface. On the
+        // bottom the light from rays holds them, which stays the same where nothing has changed since the last frame.
+        float3 above = (light.light * float4(spot, 1.f)).xyz, moved = (light.light * float4(turns.shift, 0.f)).xyz;
+        float3 below = (light.light * float4(spot + point * farBehind(input.clip, behind, view), 1.f)).xyz;
+        cover = modelCover(above, bounds, outline, light);
+        int now = modelCover(below, bounds, outline, light), before = modelCover(below + moved, bounds, outline, light);
+        bool unknown = cover < 0 || now < 0 || now != before;
+        if (!apart) unknown = shadowed(above.xy, bounds) || shadowed(above.xy + moved.xy * float(age), bounds);
+        same = same && !quad_any(unknown);
+    }
+    if (!age || !same || !(input.material == 1 || (submergedView && input.material == 15))) discard_fragment();
+    if (!apart) return waterColor(kept.rgb, input.clip.z, note);
+
+    float distance = length(point), path = min(waterPath(input.clip, distance, behind, view, light), 256.f);
+    float3 incident = point / distance;
+    Behind bent = {0.h, 1.h, 0.h};
+    if (refractive) bent = sceneBehind(spot, bentReach(incident, recordedNormal(note.xy), path), 1.f, input.clip.z,
+                                       view, unlit, albedo, opaqueDepth, true);
+    half3 lighting = sampleLighting(lightmap, input.blocklight, input.skylight);
+    half3 pigment = half3(waterBase(input.tint * lighting, light) * float(brightest(lighting)));
+    half3 bottom = seenBelow(unlit.read(here).rgb, tintedBottom ? albedo.read(here).rgb + 0.01h : 1.h, bent, half(bentShare(distance, incident, path)),
+                             note.z, pigment * pigment, half(path), light);
+    if (cover && castsLight(light)) {
+        half shade = modelShade(1.f - smoothstep(36.f, 48.f, distance), spot, distance, input.skylight, input.clip.xy, light, shadows, blueNoise);
+        bottom *= shadeWater(shade, input.blocklight, light);
+    }
+    WaterColor result = waterColor(sqrt(kept.rgb * kept.rgb + bottom * (2.h * note.w)), input.clip.z, note);
+    if (turns.parted) result.record.rgb = kept.rgb;
+    return result;
 }
 
 // The normal of the smoothed surface and that of the face, both toward the eye.
@@ -2732,7 +2829,7 @@ fragment WaterColor tintedLake(Pixel input [[stage_in]], half4 previous [[color(
 }
 
 fragment WaterColor lake(Pixel input [[stage_in]], half4 previous [[color(0)]], half4 kept [[color(1)]],
-                    half2 keptSlope [[color(2), function_constant(bentLight)]],
+                    half4 keptNote [[color(2), function_constant(noted)]], constant WaterTurns &turns [[buffer(2)]],
                     texture2d<half> lightmap [[texture(4)]],
                     depth2d<float, access::read> opaqueDepth [[texture(3)]], constant Environment &light [[buffer(5)]],
                     depth2d<float> shadows [[texture(5)]],
@@ -2740,7 +2837,7 @@ fragment WaterColor lake(Pixel input [[stage_in]], half4 previous [[color(0)]], 
                     texture2d<half> cloudLayers [[texture(7)]],
                     texture2d<half> cloudShade [[texture(8), function_constant(projectClouds)]],
                     texture2d<float> roof [[texture(13), function_constant(wakes)]],
-                    texture2d<half> unlit [[texture(14), function_constant(refractive)]],
+                    texture2d<half> unlit [[texture(14), function_constant(needsUnlit)]],
                     texture2d<half> albedo [[texture(10), function_constant(tintedOptics)]],
                     texture2d<half, access::read> blueNoise [[texture(17)]],
                     constant Motion &motion [[buffer(11), function_constant(wakes)]],
@@ -2752,6 +2849,7 @@ fragment WaterColor lake(Pixel input [[stage_in]], half4 previous [[color(0)]], 
                     device const ModelMaterial *materials [[buffer(8), function_constant(useModels)]],
                     ModelTable modelTable [[buffer(9), function_constant(useModels)]],
                     constant ModelBounds &bounds [[buffer(10), function_constant(useModels)]],
+                    depth2d<float> outline [[texture(15), function_constant(useModels)]],
                     texture2d<half> atlas [[texture(0)]], texture2d<half> water [[texture(1)]]) {
     half3 lighting = sampleLighting(lightmap, input.blocklight, input.skylight);
     if (input.material == 15) {
@@ -2766,17 +2864,18 @@ fragment WaterColor lake(Pixel input [[stage_in]], half4 previous [[color(0)]], 
             float3 normal = normalize(cross(dfdx(point), dfdy(point)));
             if (dot(incident, normal) > 0.f) normal = -normal;
             float3 direction = refract(incident, normal, 0.667f);
-            background = transmittedScene(point, direction, 0.18f, input.clip.z, previous, uint2(input.clip.xy), view,
-                                          unlit, albedo, opaqueDepth, !submergedView);
+            uint2 here = uint2(input.clip.xy);
+            background = transmittedScene(sceneBehind(point, direction, 0.18f, input.clip.z, view, unlit, albedo, opaqueDepth, !submergedView),
+                                          previous, unlit.read(here).rgb, tintedOptics ? albedo.read(here).rgb + 0.01h : 1.h);
             float fresnel = waterFresnel(dot(-incident, normal));
             half3 sky = half3(sqrt(reflectedSky(input.world, reflect(incident, normal), light, panorama, cloudLayers)));
             background = mix(background, sky * input.skylight, half(fresnel * 0.68f));
         }
-        return besideWater(half4(mix(background, layer.rgb * input.tint * lighting, layer.a), veil), kept, bentLight ? keptSlope : 0.h);
+        return besideWater(half4(mix(background, layer.rgb * input.tint * lighting, layer.a), veil), kept, noted ? keptNote : 0.h);
     }
     float behind = submergedView ? 0.f : opaqueDepth.read(uint2(input.clip.xy));
-    if (quad_all(input.clip.z <= behind)) return besideWater(previous, kept, bentLight ? keptSlope : 0.h);
-    float3 incident = input.world - view.eyeTime.xyz;
+    if (quad_all(input.clip.z <= behind)) return besideWater(previous, kept, noted ? keptNote : 0.h);
+    float3 incident = input.world - view.eyeTime.xyz - viewCenter(view);
     float distance = length(incident);
     incident /= distance;
     float3 geomNormal, baseNormal = waterNormal(input, incident, geomNormal), normal = baseNormal;
@@ -2878,11 +2977,15 @@ fragment WaterColor lake(Pixel input [[stage_in]], half4 previous [[color(0)]], 
     }
     half3 transmitted = previous.rgb * previous.rgb;
     half3 pigment = half3(base * base);
-    half2 slope = -1.h;
-    float edgeSoft = 1.f;
+    half4 note = -1.h;
+    uint2 here = uint2(input.clip.xy);
+    half3 plain = noted ? unlit.read(here).rgb : 0.h, tint = tintedOptics && noted ? albedo.read(here).rgb + 0.01h : 1.h;
+    Behind bent = {0.h, 1.h, 0.h};
+    float path = 0.f, edgeSoft = 1.f;
     if (!submergedView) {
         float thickness = waterPath(input.clip, distance, behind, view, light);
-        half pathLength = half(min(thickness, 256.f));
+        path = min(thickness, 256.f);
+        half pathLength = half(path);
         float verticalDepth = thickness * max(0.25f, -incident.y);
         if (softWater && behind > 0.f) {
             float contactEdge = smoothstep(0.0f, 0.36f, thickness);
@@ -2891,17 +2994,17 @@ fragment WaterColor lake(Pixel input [[stage_in]], half4 previous [[color(0)]], 
         }
         float refractSurface = softWater ? smoothstep(0.15f, 0.65f, upness) : float(horizontalSurface);
         if (refractive && refractSurface > 0.01f && distance < 48.f && behind > 0.f) {
-            // No finer than the record, so that repeatLake finds the same place again. Steep water does not fit into it.
+            // As the note holds it, so that repeatLake finds the same place again. Steep water does not fit into it.
             half2 recorded = recordSlope(normal);
             bool fits = all(abs(recorded) < 0.97h);
-            if (fits) slope = recorded;
+            if (fits) note.xy = recorded;
             float3 refracted = refract(incident, fits ? recordedNormal(recorded) : normal, 0.75f);
             float3 point = input.world - view.eyeTime.xyz;
             float depth = min(8.f, thickness * max(0.f, -incident.y));
             float reach = min(3.5f, depth / max(0.2f, -refracted.y));
             float fade = (1.f - smoothstep(28.f, 48.f, distance)) * smoothstep(0.055f, 0.3f, -incident.y) * edgeSoft * refractSurface;
-            half3 sample = transmittedScene(point, refracted, reach, input.clip.z, previous, uint2(input.clip.xy), view,
-                                            unlit, albedo, opaqueDepth, true);
+            bent = sceneBehind(point, refracted, reach, input.clip.z, view, unlit, albedo, opaqueDepth, true);
+            half3 sample = transmittedScene(bent, previous, plain, tint);
             transmitted = mix(transmitted, sample * sample, half(fade));
             if (light.sunlight.w > 0.f && depth > 0.04f) {
                 float causticVis = cloudSun;
@@ -2924,6 +3027,7 @@ fragment WaterColor lake(Pixel input [[stage_in]], half4 previous [[color(0)]], 
                 }
             }
         } else if (!refractive) {
+            if (horizontalSurface && distance < 48.f && behind > 0.f) note.xy = 0.h;
             half caustic = saturate(dot(half2(change), half2(0.7h, -0.7h)) * 2.2h + 0.5h);
             transmitted *= 1.h + caustic * caustic * 0.35h * exp(-pathLength * 0.18h) * input.skylight * half(light.sun.w * edgeSoft);
         }
@@ -2963,24 +3067,14 @@ fragment WaterColor lake(Pixel input [[stage_in]], half4 previous [[color(0)]], 
     }
     if (normal.y < -0.01f && !interior) weight = 0.f;
     half shade = 0.h;
-    bool dayModel = light.sun.y > 0.015f && light.sunlight.w > 0.01f;
-    bool moonModel = light.sun.y < -0.015f && light.moonlight.w > 0.01f;
-    if (useModels && horizontalSurface && (dayModel || moonModel) && input.skylight > 0.h) {
-        float3 relative = input.world - view.eyeTime.xyz;
-        float3 receiver = (light.light * float4(relative, 1.f)).xyz;
-        float3 dir = moonModel ? -light.sun.xyz : light.sun.xyz;
-        float cast = modelShadow(relative, dir, receiver.xy, distance, models, modelTable, bounds);
+    half3 below = transmitted, clear = 1.h;
+    if (useModels && horizontalSurface && input.skylight > 0.h && castsLight(light)) {
+        float3 spot = input.world - view.eyeTime.xyz;
+        float cast = modelShadow(spot, light.sun.y < 0.f ? -light.sun.xyz : light.sun.xyz, distance, light, outline, models, modelTable, bounds);
         if (cast > 0.f) {
-            float shadowRot = float(blueNoise.read(uint2(input.clip.xy) & 127u).r) * 6.2831853f;
-            float visible = sunlight(shadows, receiver, distance, light.look.lighting.z, shadowRot);
-            float weightDir = moonModel ? light.moonlight.w * 0.72f : light.sunlight.w;
-            shade = half(cast * visible * weightDir) * input.skylight;
-            half3 waterShadow = shade * (moonModel ? half3(0.56h, 0.50h, 0.40h) : half3(0.66h, 0.58h, 0.45h));
-            if (input.blocklight > 0.01h) {
-                half4 waterLamp = half4(half3(1.h, 0.70h, 0.36h) * input.blocklight, input.blocklight);
-                waterShadow /= 1.h + blockShadowWash(waterLamp, moonModel, half(light.sunlight.w), half(light.moonlight.w));
-            }
-            transmitted *= 1.h - waterShadow;
+            shade = modelShade(cast, spot, distance, input.skylight, input.clip.xy, light, shadows, blueNoise);
+            clear = shadeWater(shade, input.blocklight, light);
+            transmitted *= clear;
         }
     }
     float reflectMix = saturate(weight * 0.92f * light.look.water.w) * mix(1.f, edgeSoft, 0.94f);
@@ -3004,5 +3098,15 @@ fragment WaterColor lake(Pixel input [[stage_in]], half4 previous [[color(0)]], 
         blendedWater = mix(blendedWater, light.haze.rgb * light.haze.rgb, haze);
     }
     color = half3(blendedWater);
-    return waterColor(sqrt(max(color, 0.h)), input.clip.z, slope);
+    color = max(color, 0.h);
+    if (!noted || !turns.parted || note.x < -0.99h) return waterColor(sqrt(color), input.clip.z);
+    note.z = recordRays(previous.rgb, plain, tint);
+    half3 bottom = seenBelow(plain, tint, bent, half(bentShare(distance, incident, path)), note.z, pigment, half(path), light);
+    half share = dot(below, brightness) * half((1.f - reflectMix) * cloudSun * (1.f - fade)) / (dot(bottom, brightness) + 0.001h);
+    bottom *= clear;
+    half3 most = color / (bottom + 0.001h);
+    note.w = min(0.5h * min(share, min(most.r, min(most.g, most.b))), 1.h);
+    WaterColor result = waterColor(sqrt(color), input.clip.z, note);
+    result.record.rgb = sqrt(max(color - bottom * (2.h * note.w), 0.h));
+    return result;
 }

@@ -340,8 +340,7 @@ extern "C" JNIEXPORT void JNICALL Java_dev_nacre_MetalWorld_draw(
 }
 
 extern "C" JNIEXPORT jboolean JNICALL Java_dev_nacre_MetalWorld_drawTranslucent(
-        JNIEnv *env, jclass, jlong handle, jlong host, jlong nextColor, jlong nextDepth, jlong pastColor, jlong pastDepth,
-        jobject models, jint count) {
+        JNIEnv *env, jclass, jlong handle, jlong host, jlong nextColor, jlong nextDepth, jobject models, jint count) {
     return metal::call(env, [&] {
         auto game = reinterpret_cast<Game *>(handle);
         auto &renderer = game->renderer;
@@ -364,17 +363,14 @@ extern "C" JNIEXPORT jboolean JNICALL Java_dev_nacre_MetalWorld_drawTranslucent(
             game->stream.useRaster(recording.command);
             Texture other = metal::get<Texture>(nextDepth);
             auto &history = renderer.waterHistory;
-            history.resize(renderer.width, renderer.height, renderer.features & waterOptics);
-            history.color = metal::get<Texture>(pastColor);
-            history.depth = metal::get<Texture>(pastDepth);
-            auto [record, slope] = !renderer.scene.batches[2] ? history.skip() :
+            history.resize(renderer.width, renderer.height);
+            auto [record, note] = !renderer.scene.batches[2] ? history.skip() :
                 history.advance(game->camera, game->frames, renderer.cadence,
                                 renderer.environment.settings.x != 0.f, renderer.motion.jitterX || renderer.motion.jitterY);
             auto encoder = recording.main(swap ? metal::get<Texture>(nextColor) : renderer.color, swap ? other : renderer.depth,
-                                          !swap, !swap, nil, nil, nil, record, slope);
+                                          !swap, !swap, nil, nil, nil, record, note);
             renderer.bindTerrain(encoder);
             renderer.translucent(encoder, game->camera, swap ? renderer.depth : other, swap);
-            history.color = history.depth = nil;
             recording.park();
         }
         renderer.color = nil;

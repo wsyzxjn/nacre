@@ -584,6 +584,7 @@ fragment LightSamples traceLight(ScreenPosition input [[stage_in]], constant Vie
                                 primitive_acceleration_structure models [[buffer(7), function_constant(useModels)]],
                                 ModelTable modelTable [[buffer(9), function_constant(useModels)]],
                                 constant ModelBounds &bounds [[buffer(10), function_constant(useModels)]],
+                                depth2d<float> outline [[texture(15), function_constant(useModels)]],
                                 device atomic_uint *shadowState [[buffer(13), function_constant(blockShadowing)]],
                                 constant uint4 &shadowInfo [[buffer(14), function_constant(blockShadowing)]],
                                 constant LocalLights &lights [[buffer(6)]], texture2d<half> atlas [[texture(0)]],
@@ -659,7 +660,7 @@ fragment LightSamples traceLight(ScreenPosition input [[stage_in]], constant Vie
             }
         }
         if (useModels && (frame.progress.z & withCasts) && cosine > 0.03f && visibility > 0.01f) {
-            float cast = visibility * modelShadow(point + normal * 0.008f, lightDir, receiver.xy, distance, models, modelTable, bounds);
+            float cast = visibility * modelShadow(point + normal * 0.008f, lightDir, distance, light, outline, models, modelTable, bounds);
             extra += cast;
             visibility -= cast;
         }
@@ -802,7 +803,7 @@ fragment half4 traceCast(ScreenPosition input [[stage_in]], constant View &view 
                          constant LightFrame &frame [[buffer(2)]], constant Environment &light [[buffer(5)]],
                          primitive_acceleration_structure models [[buffer(7)]], ModelTable modelTable [[buffer(9)]],
                          constant ModelBounds &bounds [[buffer(10)]], depth2d<float> depth [[texture(1)]],
-                         depth2d<float> shadows [[texture(3)]], texture2d<half> geometry [[texture(9), function_constant(readGuides)]]) {
+                         depth2d<float> shadows [[texture(3)]], depth2d<float> outline [[texture(15)]], texture2d<half> geometry [[texture(9), function_constant(readGuides)]]) {
     float2 uv = (floor(input.uv / frame.sampling.xy) + 0.5f) * frame.sampling.xy;
     float sample = depth.sample(texel, uv, level(0));
     float3 point = positionAt(uv, sample, view);
@@ -822,7 +823,7 @@ fragment half4 traceCast(ScreenPosition input [[stage_in]], constant View &view 
     float3 direction = light.sun.y < 0.f ? -light.sun.xyz : light.sun.xyz;
     if (dot(normal, direction) <= 0.03f) return 0.h;
     float3 receiver = (light.light * float4(point + normal * 0.095f, 1)).xyz;
-    float cast = modelShadow(point + normal * 0.008f, direction, receiver.xy, distance, models, modelTable, bounds);
+    float cast = modelShadow(point + normal * 0.008f, direction, distance, light, outline, models, modelTable, bounds);
     return cast > 0.f ? half4(half(cast * sunlight(shadows, receiver, distance, light.look.lighting.z))) : 0.h;
 }
 

@@ -52,6 +52,9 @@ struct Models {
     simd_float4x4 sun = {};
     double built = 0;
     ComputePipeline envelope;
+    Pipeline caster;
+    id<MTLDepthStencilState> nearest;
+    Texture outline; // the ones around the eye as the sun sees them
 
     // While the eye rests they only have to be as recent as the light that is traced against them.
     void build(Command command, std::span<const ModelDraw> draws, const View &camera, const simd_float4x4 &light,
@@ -148,12 +151,47 @@ struct Models {
         [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
         [encoder buildAccelerationStructure:geometry descriptor:descriptor
             scratchBuffer:MTL4BufferRangeMake(scratch.gpuAddress, scratch.length)];
-        [encoder barrierAfterStages:producers beforeQueueStages:MTLStageFragment
+        [encoder barrierAfterStages:producers | MTLStageBlit beforeQueueStages:MTLStageVertex | MTLStageFragment
             visibilityOptions:MTL4VisibilityOptionDevice];
+        [encoder endEncoding];
+        drawOutline(command, draws, light);
+    }
+
+    void drawOutline(Command command, std::span<const ModelDraw> draws, const simd_float4x4 &light) {
+        if (!outline) {
+            outline = target(MTLPixelFormatDepth16Unorm, 1024, 1024);
+            auto desc = [MTL4RenderPipelineDescriptor new];
+            desc.vertexFunctionDescriptor = shader(@"castModel");
+            desc.fragmentFunctionDescriptor = shader(@"cutModel");
+            caster = renderPipeline(desc);
+            auto state = [MTLDepthStencilDescriptor new];
+            state.depthWriteEnabled = YES;
+            state.depthCompareFunction = MTLCompareFunctionGreater;
+            nearest = [device newDepthStencilStateWithDescriptor:state];
+        }
+        auto pass = renderPass();
+        depthTarget(pass, outline, MTLLoadActionClear);
+        auto encoder = renderEncoder(command, pass, false);
+        encoder.label = @"Nacre entity outline";
+        pipeline(encoder, caster);
+        hold(nearest);
+        [encoder setDepthStencilState:nearest];
+        bindBuffer<MTLRenderStageVertex>(active->bindings, 0);
+        bindBuffer<MTLRenderStageFragment>(active->bindings, 0);
+        constants<MTLRenderStageVertex>(light, 1);
+        auto materials = static_cast<const Material *>(active->bindings.contents);
+        for (uint index = 0; index < draws.size(); ++index) {
+            const auto &draw = draws[index];
+            if (!(draw.channels & cast)) continue;
+            [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:draw.count
+                                 indexType:draw.indexBytes == 2 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32
+                               indexBuffer:materials[index].indices indexBufferLength:size_t(draw.count) * draw.indexBytes
+                             instanceCount:1 baseVertex:0 baseInstance:index];
+        }
         [encoder endEncoding];
     }
 
-    void bind(Pipeline pipeline, uint slot) const {
+    void bind(Encoder encoder, Pipeline pipeline, uint slot) const {
         auto &table = active->tables[slot];
         if (!table || active->states[slot] != pipeline) {
             table = fragmentIntersections(pipeline, @"modelCutout", active->bindings);
@@ -165,5 +203,6 @@ struct Models {
         [fragment setAddress:active->bindings.gpuAddress atIndex:8];
         [fragment setResource:table.gpuResourceID atBufferIndex:9];
         [fragment setAddress:active->bounds.gpuAddress atIndex:10];
+        bindTexture(encoder, outline, 15);
     }
 };

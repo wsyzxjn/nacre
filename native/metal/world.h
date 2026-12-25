@@ -19,7 +19,7 @@ void nacre_read(id<MTL4RenderCommandEncoder> encoder, id<MTLTexture> texture, MT
 id<MTL4CommandBuffer> nacre_world(void *host, bool resumeMain);
 id<MTL4RenderCommandEncoder> nacre_main(void *host, id<MTLTexture> color, id<MTLTexture> depth, bool load, bool loadDepth,
                                       id<MTLTexture> geometry, id<MTLTexture> albedo, id<MTLTexture> receiver,
-                                      id<MTLTexture> record, id<MTLTexture> slope);
+                                      id<MTLTexture> record, id<MTLTexture> note);
 void nacre_fence(id<MTL4CommandBuffer> command);
 void nacre_park(void *host);
 // Leaves a draw that fills a whole image to the next pass over it. It reads the given color and depth, and may have

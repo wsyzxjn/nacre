@@ -13,7 +13,7 @@ struct Recording {
         flight = nacre_slot();
     }
     Encoder main(Texture color, Texture depth, bool load, bool loadDepth,
-                 Texture geometry = nil, Texture albedo = nil, Texture receiver = nil, Texture record = nil, Texture slope = nil) const;
+                 Texture geometry = nil, Texture albedo = nil, Texture receiver = nil, Texture record = nil, Texture note = nil) const;
     void park() const { nacre_park(host); }
 };
 
@@ -45,12 +45,12 @@ static Encoder worldTables(id<MTL4RenderCommandEncoder> encoder, bool mesh) {
 }
 
 Encoder Recording::main(Texture color, Texture depth, bool load, bool loadDepth,
-                        Texture geometry, Texture albedo, Texture receiver, Texture record, Texture slope) const {
+                        Texture geometry, Texture albedo, Texture receiver, Texture record, Texture note) const {
     resident(geometry);
     resident(albedo);
     resident(receiver);
-    for (Texture texture : {record, slope}) if (texture.storageMode != MTLStorageModeMemoryless) resident(texture);
-    auto encoder = nacre_main(host, color, depth, load, loadDepth, geometry, albedo, receiver, record, slope);
+    for (Texture texture : {record, note}) if (texture.storageMode != MTLStorageModeMemoryless) resident(texture);
+    auto encoder = nacre_main(host, color, depth, load, loadDepth, geometry, albedo, receiver, record, note);
     if (!encoder) throw std::runtime_error("Nacre world encoder unavailable");
     return worldTables(encoder, true);
 }

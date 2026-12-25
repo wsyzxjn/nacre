@@ -528,12 +528,12 @@ id<MTL4CommandBuffer> nacre_world(void* host, bool resumeMain) {
 
 id<MTL4RenderCommandEncoder> nacre_main(void*, id<MTLTexture> color, id<MTLTexture> depth, bool load, bool loadDepth,
                                       id<MTLTexture> geometry, id<MTLTexture> albedo, id<MTLTexture> receiver,
-                                      id<MTLTexture> record, id<MTLTexture> slope) {
+                                      id<MTLTexture> record, id<MTLTexture> note) {
     Targets targets;
     targets.colors[0] = Surface(color, load ? MTLLoadActionLoad : MTLLoadActionDontCare);
     auto guides = load ? MTLLoadActionLoad : MTLLoadActionClear;
     targets.colors[1] = record ? Surface(record, MTLLoadActionClear) : Surface(geometry, guides);
-    targets.colors[2] = record ? Surface(slope, MTLLoadActionClear) : Surface(albedo, guides);
+    targets.colors[2] = record ? Surface(note, MTLLoadActionClear) : Surface(albedo, guides);
     targets.colors[3] = Surface(receiver, guides);
     targets.depth = Surface(depth, loadDepth ? MTLLoadActionLoad : MTLLoadActionClear);
     targets.depth.aspects = 2;

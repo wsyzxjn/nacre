@@ -73,7 +73,6 @@ public final class MetalWorld {
     private static float reach;
     private static long handle;
     private static TextureTarget resolved;
-    private static TextureTarget past; // what lay behind the water in the last frame
     private static boolean pending;
     private static GpuTexture sceneColor, sceneDepth;
     private static GpuTexture materialSource;
@@ -88,8 +87,7 @@ public final class MetalWorld {
     private static native void draw(long handle, long device, long target, long depth, long atlas, long lightmap,
                                     ByteBuffer uniforms, ByteBuffer updates, int bytes, int records, ByteBuffer movement,
                                     int anchorX, int anchorZ);
-    private static native boolean drawTranslucent(long handle, long device, long nextColor, long nextDepth,
-                                                  long pastColor, long pastDepth, ByteBuffer models, int count);
+    private static native boolean drawTranslucent(long handle, long device, long nextColor, long nextDepth, ByteBuffer models, int count);
     private static native void release(long handle);
     private static native void textures(long handle, byte[] sky, byte[] noise, byte[] lut);
     private static native void finish(long handle, long device, long source, long target, long depth, boolean temporal);
@@ -268,14 +266,10 @@ public final class MetalWorld {
         modelChannels = 0;
         var nextColor = resolved.getColorTexture();
         var nextDepth = resolved.getDepthTexture();
-        var pastColor = past.getColorTexture();
-        var pastDepth = past.getDepthTexture();
         if (drawTranslucent(handle, NacreFrame.device(), NacreFrame.overwrite(nextColor), NacreFrame.read(nextDepth),
-                NacreFrame.read(pastColor), NacreFrame.read(pastDepth), models, models.position() / MODEL_BYTES)) {
+                models, models.position() / MODEL_BYTES)) {
             NacreFrame.exchange(sceneColor, nextColor);
             NacreFrame.exchange(sceneDepth, nextDepth);
-            NacreFrame.exchange(nextColor, pastColor);
-            NacreFrame.exchange(nextDepth, pastDepth);
         }
         sceneColor = sceneDepth = null;
     }
@@ -316,7 +310,6 @@ public final class MetalWorld {
         sceneDepth = target.getDepthTexture();
         long depth = NacreFrame.overwrite(sceneDepth);
         resolved = matching(resolved, "Nacre resolved world", target);
-        past = matching(past, "Nacre last scene", target);
         if (handle == 0) {
             handle = open(resource("terrain.metal"), resource("textures/water.png"), resource("textures/clouds.png"),
                     resource("textures/worley_perlin.bin"), resource("textures/blue_noise.bin"),
@@ -386,8 +379,8 @@ public final class MetalWorld {
         secondary.begin();
         distant.closeSession();
         sceneColor = sceneDepth = null;
-        for (var scene : new TextureTarget[] {resolved, past}) if (scene != null) scene.destroyBuffers();
-        resolved = past = null;
+        if (resolved != null) resolved.destroyBuffers();
+        resolved = null;
         distant.coverage.clear();
         unbuilt.clear();
         hidden.clear();

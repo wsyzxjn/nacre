@@ -41,6 +41,15 @@ struct View {
     bool sameCamera(const View &other) const {
         return simd_all(eyeTime.xyz == other.eyeTime.xyz) && !memcmp(&clip, &other.clip, sizeof(clip));
     }
+
+    // The same view from the place where its rays meet, see viewCenter.
+    View centered() const {
+        auto center = inverse.columns[2].xyz / inverse.columns[2].w;
+        View result = {clip, inverse, eyeTime + simd_make_float4(center, 0.f)};
+        result.clip.columns[3] = simd_mul(clip, simd_make_float4(center, 1.f));
+        for (auto &column : result.inverse.columns) column.xyz -= center * column.w;
+        return result;
+    }
 };
 struct Appearance {
     static constexpr simd_float4 neutral = {1, 1, 1, 1};
@@ -198,12 +207,12 @@ static MTLFunctionConstantValues *qualityOptions(uint quality, bool textured, ui
     return options;
 }
 
-// The water pass also records the water by itself, and the slope of its waves where they bend the light from below.
-static constexpr MTLPixelFormat recordFormat = MTLPixelFormatRGBA8Unorm, slopeFormat = MTLPixelFormatRG8Snorm;
+// The water pass also records the water by itself, with a note on how to put the bottom back into it.
+static constexpr MTLPixelFormat recordFormat = MTLPixelFormatRGBA8Unorm, noteFormat = MTLPixelFormatRGBA16Snorm;
 
-static void besideWater(MTL4RenderPipelineColorAttachmentDescriptorArray *attachments, bool bent, bool write = false) {
+static void besideWater(MTL4RenderPipelineColorAttachmentDescriptorArray *attachments, bool write = false) {
     attachments[1].pixelFormat = recordFormat;
-    if (bent) attachments[2].pixelFormat = slopeFormat;
+    attachments[2].pixelFormat = noteFormat;
     if (!write) attachments[1].writeMask = attachments[2].writeMask = MTLColorWriteMaskNone;
 }
 
@@ -298,7 +307,7 @@ static id<MTLIntersectionFunctionTable> lightIntersections(id<MTLComputePipeline
 
 static MTL4PipelineDescriptor *terrainDescriptor(NSString *name, uint flags = 0, bool rays = false, uint rate = 0,
                                                  bool sky = false, bool models = false, bool waterOnly = false, bool masked = false,
-                                                 bool remote = false, bool plain = false, bool moving = false) {
+                                                 bool remote = false, bool plain = false, bool parted = false) {
     auto objectOptions = [MTLFunctionConstantValues new];
     bool solidCaster = [name isEqualToString:@"shadowSolid"];
     [objectOptions setConstantValue:&solidCaster type:MTLDataTypeBool atIndex:9];
@@ -306,7 +315,7 @@ static MTL4PipelineDescriptor *terrainDescriptor(NSString *name, uint flags = 0,
     [objectOptions setConstantValue:&mainTerrain type:MTLDataTypeBool atIndex:4];
     bool lake = [name isEqualToString:@"lake"], repeated = [name isEqualToString:@"repeatLake"];
     bool tinted = [name isEqualToString:@"tintedLake"];
-    bool shadow = [name hasPrefix:@"shadow"], bare = shadow || (repeated && !moving);
+    bool shadow = [name hasPrefix:@"shadow"], bare = shadow || (repeated && !parted);
     uint lighting = remote ? remoteLighting : plain ? terrainLighting & ~(wetGround | waterOptics | interactiveWater) : terrainLighting;
     // Both stages agree on what the corners hand over.
     auto options = [&](uint mask) {
@@ -328,12 +337,13 @@ static MTL4PipelineDescriptor *terrainDescriptor(NSString *name, uint flags = 0,
         if (rays) desc.fragmentStaticLinkingDescriptor.functionDescriptors = models
                 ? @[shader(@"foliage"), shader(@"modelCutout")] : @[shader(@"foliage")];
         desc.fragmentFunctionDescriptor = shader(name, constants);
-        besideWater(desc.colorAttachments, flags & waterOptics, true);
+        besideWater(desc.colorAttachments, true);
     } else if (repeated || tinted) {
-        auto constants = options(flags & (tinted || moving ? waterLighting : waterOptics | submergedView));
-        [constants setConstantValue:&moving type:MTLDataTypeBool atIndex:14];
+        auto constants = options(flags & (tinted || parted ? waterLighting : waterOptics | submergedView));
+        [constants setConstantValue:&models type:MTLDataTypeBool atIndex:8];
+        [constants setConstantValue:&parted type:MTLDataTypeBool atIndex:14];
         desc.fragmentFunctionDescriptor = shader(name, constants);
-        besideWater(desc.colorAttachments, flags & waterOptics, true);
+        besideWater(desc.colorAttachments, true);
     } else if (!shadow) {
         desc.fragmentFunctionDescriptor = shader(remote ? @"farLand" : name, options(flags & lighting));
         guideFormats(desc.colorAttachments, flags, !remote);
@@ -422,26 +432,27 @@ struct WaterHistory {
     static constexpr float cellSize = 32.f; // in pixels
     struct Turns {
         std::array<simd_float4x4, 8> origins;
-        simd_float4x4 remote, clip;
+        simd_float4x4 remote;
         simd_float3x3 directions, before;
         simd_float3 shift; // how far the eye has moved since then
         float scale;
-        uint count, first, row;
+        uint count, first, row, parted;
     } turns = {};
-    struct Image { Texture color, slope; };
+    struct Image { Texture color, note; };
     std::array<Image, 2> images;
     Image unused; // stands in for them in the tiles of a pass without any water
-    Texture color, depth; // the opaque scene of the last frame
     std::array<View, 8> views = {}; // from the last one back
     uint64_t sequence = 0;
     uint index = 0;
     bool valid = false, wet = false;
-    bool moving = false, renews = false; // slopes only matter to an eye that moves
+    // Whether the last image leaves out the bottom, and whether the next one does. It has to as long as the eye moves. After a walk
+    // the sway fades out without ever ending, but less than a hundredth of a millimeter moves nothing by a visible amount.
+    bool parted = false, leaving = false;
 
-    void resize(uint width, uint height, bool bent) {
-        if (unused.color.width == width && unused.color.height == height && bent == (unused.slope != nil)) return;
+    void resize(uint width, uint height) {
+        if (unused.color.width == width && unused.color.height == height) return;
         auto create = [&](MTLStorageMode storage) {
-            return Image{target(recordFormat, width, height, storage), bent ? target(slopeFormat, width, height, storage) : nil};
+            return Image{target(recordFormat, width, height, storage), target(noteFormat, width, height, storage)};
         };
         unused = create(MTLStorageModeMemoryless);
         images = {};
@@ -449,8 +460,9 @@ struct WaterHistory {
         valid = false;
     }
 
-    Image advance(const View &view, uint64_t frame, const Cadence &cadence, bool submerged, bool jittered) {
+    Image advance(const View &camera, uint64_t frame, const Cadence &cadence, bool submerged, bool jittered) {
         uint width = uint(unused.color.width), height = uint(unused.color.height);
+        auto view = camera.centered();
         const auto &last = views.front();
         auto shift = view.eyeTime.xyz - last.eyeTime.xyz;
         bool usable = valid && !jittered && sequence + 1 == frame && wet == submerged && simd_length_squared(shift) < 1.f;
@@ -470,17 +482,17 @@ struct WaterHistory {
         float focal = 0.5f * height * simd_length(simd_float3{view.clip.columns[0].y, view.clip.columns[1].y, view.clip.columns[2].y});
         // The phase has to suit every number of turns a cell may fall back to.
         uint first = uint(frame % 120);
-        turns = {turns.origins, simd_mul(direction, view.inverse), last.clip, directions(view.inverse), directions(last.inverse),
-                 shift, focal / cellSize, count, first, count < 4 ? 1u : 2u};
+        turns = {turns.origins, simd_mul(direction, view.inverse), directions(view.inverse), directions(last.inverse),
+                 shift, focal / cellSize, count, first, count < 4 ? 1u : 2u, 0u};
         std::shift_right(views.begin(), views.end(), 1);
         views.front() = view;
         sequence = frame;
         wet = submerged;
         valid = true;
         index ^= 1u;
-        bool rested = !std::exchange(moving, simd_any(shift != 0.f));
-        renews = moving && !wet && !(rested && unused.slope);
-        return {images[index].color, moving ? images[index].slope : unused.slope};
+        parted = std::exchange(leaving, !wet && !jittered && simd_length_squared(shift) > 1.e-10f);
+        turns.parted = leaving;
+        return {images[index].color, leaving ? images[index].note : unused.note};
     }
 
     const Image &previous() const { return images[index ^ 1u]; }
@@ -523,7 +535,7 @@ struct Renderer {
     Texture blankDepth;
     struct Water {
         Pipeline raster, tinted;
-        std::array<Pipeline, 2> repeated = {}; // for an eye that rests and for one that moves
+        std::array<Pipeline, 3> repeated = {}; // as it is, with the bottom put back in, and that among entities
         std::array<Pipeline, 2> mixed = {}, clear = {};
     };
     std::array<Water, 2> waterPass = {};
@@ -545,7 +557,7 @@ struct Renderer {
     CloudAtlas atlas;
     Atmosphere atmosphere;
     Pipeline background, dimensionBackground, localBackground, localDimensionBackground;
-    std::array<Pipeline, 2> copyScene = {}; // with and without the slopes of the water
+    Pipeline copyScene;
     std::array<Pipeline, 4> restoreTerrain = {};
     id<MTLDepthStencilState> test, skyTest, writeAll;
 
@@ -597,7 +609,7 @@ struct Renderer {
             if ((mask & glossySurfaces) && (mask & entityReflections)) selection |= entityShadows;
             if ((mask & localShadows) && (mask & dynamicLights)) selection |= localShadows | entityShadows;
             if (selection & (indirectLight | bounceVolume)) selection |= mask & metalDenoise;
-            if (selection) selection |= mask & (waterOptics | otherWorld);
+            if (selection) selection |= mask & otherWorld;
             return selection & bounceVolume ? selection | indirectLight : selection;
         };
         uint selected = lighting(flags);
@@ -610,8 +622,11 @@ struct Renderer {
             auto &pass = waterPass[wet];
             uint options = flags | (wet ? submergedView : 0u);
             if (!pass.raster) pipelines.add(pass.raster, terrainDescriptor(@"lake", options, false, 0, panorama != nil));
-            for (bool moving : {false, true}) if (!pass.repeated[moving] && !(wet && moving))
-                pipelines.add(pass.repeated[moving], terrainDescriptor(@"repeatLake", options, false, 0, false, false, false, false, false, false, moving));
+            for (uint kind = 0; kind < pass.repeated.size(); ++kind) {
+                if (kind == 2 && !(flags & Models::sunShadows)) pass.repeated[kind] = nil;
+                else if (!pass.repeated[kind] && !(wet && kind))
+                    pipelines.add(pass.repeated[kind], terrainDescriptor(@"repeatLake", options, false, 0, false, kind == 2, false, false, false, false, kind));
+            }
             if (wet && !pass.tinted && !(flags & (waterOptics | interactiveWater))) pipelines.add(pass.tinted, terrainDescriptor(@"tintedLake", options));
             for (uint actors : {0u, 1u}) {
                 if (actors && !(flags & Models::features)) {
@@ -629,10 +644,8 @@ struct Renderer {
         blankDepth = target(MTLPixelFormatDepth16Unorm, 1, 1);
         casters = {renderPipeline(terrainDescriptor(@"shadowSolid")), renderPipeline(terrainDescriptor(@"shadowCutout"))};
         auto desc = screenDescriptor(shader(@"copyScene"));
-        for (bool bent : {false, true}) {
-            besideWater(desc.colorAttachments, bent);
-            copyScene[bent] = renderPipeline(desc);
-        }
+        besideWater(desc.colorAttachments);
+        copyScene = renderPipeline(desc);
         auto state = [MTLDepthStencilDescriptor new];
         state.depthWriteEnabled = YES;
         state.depthCompareFunction = MTLCompareFunctionGreater;
@@ -753,16 +766,20 @@ struct Renderer {
         bindTexture(encoder, color, 14);
         atlas.bind(encoder, scene.clouds);
         if (lightmap) bindTexture(encoder, lightmap, 4);
+        constants<MTLRenderStageFragment>(waterHistory.turns, 2);
+        if ((features & waterOptics) && guides.albedo) bindTexture(encoder, guides.albedo, 10);
+        bindTexture(encoder, shadows.depth, 5);
+        bindTexture(encoder, scene.blueNoise, 17);
         if (waterHistory.turns.count > 1) {
-            constants<MTLRenderStageFragment>(waterHistory.turns, 2);
             const auto &last = waterHistory.previous();
             bindTexture(encoder, last.color, 2);
-            if (last.slope) bindTexture(encoder, last.slope, 9);
-            if (waterHistory.renews) {
-                bindTexture(encoder, waterHistory.depth, 15);
-                bindTexture(encoder, waterHistory.color, 16);
+            if (waterHistory.parted) bindTexture(encoder, last.note, 9);
+            bool shaded = waterHistory.parted && pass.repeated[2] && models.active && (models.channels & Models::cast);
+            auto repeated = pass.repeated[waterHistory.parted + shaded];
+            if (shaded) {
+                bindBuffer<MTLRenderStageFragment>(models.active->bounds, 10);
+                bindTexture(encoder, models.outline, 15);
             }
-            auto repeated = pass.repeated[waterHistory.renews];
             if (!pass.tinted) layer(encoder, view, 2, repeated);
             else eachRun([&](auto run, size_t first) {
                 if (!run.water) layer(encoder, view, 2, repeated, first, run.count);
@@ -773,10 +790,7 @@ struct Renderer {
             constants<MTLRenderStageFragment>(motion, 11);
             bindTexture(encoder, field.roof, 13);
         }
-        if ((features & waterOptics) && guides.albedo) bindTexture(encoder, guides.albedo, 10);
         if (panorama) bindTexture(encoder, panorama, 6);
-        bindTexture(encoder, shadows.depth, 5);
-        bindTexture(encoder, scene.blueNoise, 17);
         if (!scene.world) return layer(encoder, view, 2, pass.raster);
 
         bindBuffer<MTLRenderStageFragment>(scene.bases, 3);
@@ -786,7 +800,7 @@ struct Renderer {
             auto state = run.water ? pass.clear[actors] : pass.mixed[actors];
             uint slot = Radiance::traceCount + 4u * wet + 2u * run.water + actors;
             bindTracing(MTLRenderStageFragment, scene.world, scene.mask, intersections(state, slot));
-            if (actors) models.bind(state, run.water ? 2 : 1);
+            if (actors) models.bind(encoder, state, run.water ? 2 : 1);
             layer(encoder, view, 2, state, first, run.count);
         });
     }
@@ -847,7 +861,7 @@ struct Renderer {
         bindTexture(encoder, source, 3);
         if (copy) {
             if (radiance.active) radiance.apply(encoder, view, environment, guides, field, volume);
-            else pipeline(encoder, copyScene[(features & waterOptics) != 0]);
+            else pipeline(encoder, copyScene);
             bindTexture(encoder, color, 0);
             hold(writeAll);
             [encoder setDepthStencilState:writeAll];

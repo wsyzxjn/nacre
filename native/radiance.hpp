@@ -87,8 +87,6 @@ struct Radiance {
 
     void configure(Compilation &pipelines, uint flags) {
         *this = {};
-        bool bent = flags & waterOptics;
-        flags &= ~waterOptics;
         if (!flags) return;
         photo = flags & accumulation;
         glossy = flags & glossySurfaces;
@@ -156,7 +154,7 @@ struct Radiance {
             uint mask = sources ? flags : flags & ~dynamicLights;
             [options setConstantValue:&mask type:MTLDataTypeUInt atIndex:7];
             auto resolve = screenDescriptor(shader(@"applyLight", options));
-            besideWater(resolve.colorAttachments, bent);
+            besideWater(resolve.colorAttachments);
             pipelines.add(composite[sources], resolve);
         }
         if (shadowing) {
@@ -281,7 +279,7 @@ struct Radiance {
         auto encoder = renderEncoder(command, pass, false);
         encoder.label = @"Nacre light transport";
         pipeline(encoder, state);
-        if (actors) actors->bind(state, 0);
+        if (actors) actors->bind(encoder, state, 0);
         constants<MTLRenderStageFragment>(view);
         constants<MTLRenderStageFragment>(frame, 2);
         constants<MTLRenderStageFragment>(environment, 5);
@@ -401,7 +399,7 @@ struct Radiance {
         pass.depthAttachment.storeAction = MTLStoreActionDontCare;
         auto encoder = renderEncoder(command, pass, false);
         encoder.label = @"Nacre entity shadows";
-        actors.bind(casting, 4);
+        actors.bind(encoder, casting, 4);
         auto onSunMap = simd_mul(environment.light, view.inverse);
         constants<MTLRenderStageVertex>(onSunMap);
         constants<MTLRenderStageFragment>(onSunMap, 1);
@@ -436,7 +434,7 @@ struct Radiance {
         }
         auto state = mirrors[actors != nullptr];
         auto encoder = screenPass(command, @"Nacre reflections", state, {reflection, mirrored});
-        if (actors) actors->bind(state, 3);
+        if (actors) actors->bind(encoder, state, 3);
         constants<MTLRenderStageFragment>(view);
         constants<MTLRenderStageFragment>(frame, 2);
         constants<MTLRenderStageFragment>(environment, 5);
