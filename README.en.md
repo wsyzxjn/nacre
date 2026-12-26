@@ -22,6 +22,21 @@ Nacre connects to RenderPearl through a native Metal 4 backend and uses Sodium f
 
 On a Mac with the preview assets installed, run `./tools/preview/record` to reshoot the film and update the benchmark results. See the [recording guide (Chinese)](tools/preview/README.md).
 
+## Apple M4 performance
+
+Nacre `0.1.0-beta.1+mc26.4` averaged **223 FPS** across three scenes at native **2560 × 1440** in fullscreen on a Mac mini (Apple M4, 10-core GPU, 16 GB unified memory, macOS 27.4).
+
+The test instance included Sodium, Lithium, C2ME and other optimization mods. We used **Extreme** quality and [Cinematic style with 21 advanced effects](tools/preview/cinematic.json), a 16-chunk render distance, a 10-chunk simulation distance and a 58° field of view. Distant terrain, VSync, upscaling and frame generation were off.
+
+| Singleplayer scene | Average FPS | 1% low FPS |
+| --- | ---: | ---: |
+| Sunset on the lake | 153 | 83 |
+| Daylight river | 220 | 126 |
+| Cherry grove | 295 | 140 |
+| **Overall** | **223** | **91** |
+
+RenderBench recorded 10,707 frames over four runs of the [same camera paths](tools/preview/views.json). Each scene had a 4-second warmup and about 4 seconds of measurement per run. The 1% low is calculated from the mean frame time of the slowest 1% of frames. Rendered FPS can exceed the display’s 120 Hz refresh rate.
+
 ## Comparison with Iris Shaders
 
 Using Iris + Mellow on macOS as an example. Other shader packs vary in features and performance.
@@ -66,10 +81,6 @@ On an Apple Silicon Mac with JDK 25 and Xcode (including the macOS 26 SDK), run 
 ```
 
 This builds the native library, packages the shaders and runs the test suite. CI skips GPU tests when no compatible device is available. Run the full suite on a Metal 4-capable Mac to verify shader compilation and GPU readback. The packaged mod is written to `build/libs/nacre-<version>.jar`. Gradle fetches Sodium from Modrinth Maven by default; for offline or local dependencies, see [Build Notes](native/README.md#构建) (Chinese).
-
-### Automated releases
-
-Pushes to `main` run [CI](.github/workflows/ci.yml). Pushing a version tag on the intended commit triggers [Release](.github/workflows/release.yml). The tag must be `v` followed by the full `version` in that commit's [fabric.mod.json](native/game/fabric.mod.json), including the `+mc` suffix. The workflow validates the tag, builds and tests the mod, then publishes the JAR and SHA-256 checksum. Versions with a prerelease identifier such as `-beta` are marked as prereleases.
 
 ## Acknowledgements & License
 

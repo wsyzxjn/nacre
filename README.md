@@ -22,6 +22,21 @@ Nacre 通过原生 Metal 4 后端对接 RenderPearl，使用 Sodium 构建地形
 
 在已配置素材库的拍摄机上，运行 `./tools/preview/record` 即可重新录制预览片并更新同场实测数据。详见[录制说明](tools/preview/README.md)。
 
+## Apple M4 实测帧率
+
+Mac mini（Apple M4，10 核 GPU，16 GB 统一内存，macOS 27.4）在原生 **2560 × 1440** 全屏下运行 Nacre `0.1.0-beta.1+mc26.4`，三个场景平均 **223 FPS**。
+
+测试实例装有 Sodium、Lithium、C2ME 等优化模组。画质为 **超极致**，搭配[电影风格（21 项高级效果）](tools/preview/cinematic.json)，视距 16 区块，模拟距离 10 区块，视场角 58°。关闭远景地形、垂直同步、超分和插帧。
+
+| 单人场景 | 平均 FPS | 1% Low FPS |
+| --- | ---: | ---: |
+| 夕阳湖面 | 153 | 83 |
+| 日间河谷 | 220 | 126 |
+| 樱花林 | 295 | 140 |
+| **整体** | **223** | **91** |
+
+RenderBench 沿[固定路线](tools/preview/views.json)测试四轮，每个场景每轮预热 4 秒、计时约 4 秒，共记录 10,707 帧。1% Low 取耗时最长的 1% 帧，按其平均帧时换算为 FPS。表中为渲染帧率，可高于显示器的 120 Hz 刷新率。
+
 ## 与 Iris 光影方案对比
 
 以下以 macOS 上的 Iris + Mellow 为例。其他光影包的功能和表现会有所不同。
@@ -66,10 +81,6 @@ Nacre 通过原生 Metal 4 后端对接 RenderPearl，使用 Sodium 构建地形
 ```
 
 该命令会构建原生库、打包着色器并运行测试。缺少兼容设备时，CI 会跳过依赖 GPU 的测试。完整验证需要在支持 Metal 4 的 Mac 上运行，包括 GPU 读回和着色器编译校验。构建产物位于 `build/libs/nacre-<version>.jar`。Gradle 默认从 Modrinth Maven 获取 Sodium，离线或使用本地依赖时请参阅[构建说明](native/README.md#构建)。
-
-### 自动发版
-
-推送到 `main` 会运行 [CI](.github/workflows/ci.yml)。向远端推送指向待发布提交的版本标签才会触发 [Release](.github/workflows/release.yml)。标签必须是 `v` 加上该提交中 [fabric.mod.json](native/game/fabric.mod.json) 的完整 `version`，包括 `+mc` 后缀。工作流校验标签、构建并测试，成功后上传 JAR 和 SHA-256 校验文件。带 `-beta` 等预发布标识的版本会标为预发布。
 
 ## 致谢与许可
 
