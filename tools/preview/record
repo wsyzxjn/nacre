@@ -1,0 +1,102 @@
+#!/usr/bin/env -S uv run --offline --no-project --script
+# /// script
+# requires-python = "==3.11.*"
+# dependencies = ["numpy==2.2.6", "scipy==1.15.3"]
+# ///
+"""Rebuild, shoot, measure and export Nacre's preview in a fresh workspace."""
+
+import argparse
+import os
+import shutil
+import sys
+import tempfile
+from datetime import datetime
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+import capture
+from plans import PROJECT, SIZE, prepare, write
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--studio",
+        type=Path,
+        default=os.getenv("NACRE_PREVIEW_HOME", capture.STUDIO),
+        help="directory with inputs/ and exports/",
+    )
+    parser.add_argument(
+        "--check", action="store_true", help="check inputs and build tools without launching Minecraft"
+    )
+    parser.add_argument(
+        "--cave-only", action="store_true", help="shoot only the 20 s first-person railway sequence"
+    )
+    parser.add_argument(
+        "--keep-raw", action="store_true", help="retain the per-frame RGBA reads after verification"
+    )
+    args = parser.parse_args()
+    if not __debug__:
+        raise RuntimeError("Preview validation requires Python assertions")
+    studio = args.studio.expanduser().resolve()
+    inputs = studio / "inputs"
+    pins = capture.preflight(inputs)
+    base = PROJECT / "build/preview-runs"
+    base.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix=datetime.now().strftime("%Y%m%d-%H%M%S-"), dir=base))
+    print("Working directory:", work, flush=True)
+    takes = work / "takes"
+    for folder in [takes, work / "edit", work / "output"]:
+        folder.mkdir()
+    jobs = prepare(takes, args.cave_only)
+    count = sum(len(p.read_text().splitlines()) - 1 for p in takes.glob("*/*.path"))
+    required = count * SIZE[0] * SIZE[1] * 4 + 5_000_000_000
+    print(
+        f"{len(jobs)} client{'s' if len(jobs) != 1 else ''} · {count} readbacks · {required / 1e9:.1f} GB including staging",
+        flush=True,
+    )
+    if not args.check and shutil.disk_usage(work).free < required:
+        raise OSError("Insufficient space for raw capture at " + str(work))
+    local, cp = capture.build(work, inputs)
+    manifest = {
+        "inputs": pins,
+        "jar": local.name,
+        "sha256": capture.sha(local),
+        "jobs": jobs,
+        "frames": count,
+    }
+    write(work / "build.json", manifest)
+    print(local.name, manifest["sha256"], flush=True)
+    if args.check:
+        print("Inputs and build OK")
+        return
+    import checks
+
+    baseline = capture.config_hashes()
+    for index, job in enumerate(jobs, 1):
+        print(f"[{index}/{len(jobs)}] {job}", flush=True)
+        out = takes / job
+        capture.shoot(out, inputs, local, cp)
+        checks.verify(out)
+    if capture.config_hashes() != baseline or capture.sources(inputs) != pins:
+        raise RuntimeError("Configuration or input kit changed during filming")
+    results = checks.collect(work, args.cave_only)
+    import edit
+    import publish
+
+    edit.compose(work, inputs, results)
+    publish.export(work, results)
+    destination = studio / "exports" / work.name
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(work / "output", destination)
+    for src in (work / "output").iterdir():
+        if capture.sha(src) != capture.sha(destination / src.name):
+            raise OSError(f"Export copy failed for {src.name}")
+    print("Export verified:", destination, flush=True)
+    if not args.keep_raw:
+        for raw in takes.glob("*/*.rgba"):
+            raw.unlink()
+
+
+if __name__ == "__main__":
+    main()

@@ -24,8 +24,7 @@ abstract class DistantChunkHook {
     @Inject(method = "replaceWithPacketData", at = @At("RETURN"))
     private void nacre$onChunkLoaded(int x, int z, ClientboundLevelChunkPacketData data,
                                      CallbackInfoReturnable<LevelChunk> callback) {
-        LevelChunk chunk = callback.getReturnValue();
-        if (chunk != null) MetalWorld.distant.onChunkLoaded(level, chunk);
+        if (callback.getReturnValue() != null) MetalWorld.distant.markChunkDirty(level, x, z);
     }
 
     @Inject(method = "onLightUpdate", at = @At("RETURN"))

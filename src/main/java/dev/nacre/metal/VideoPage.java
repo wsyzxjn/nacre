@@ -67,6 +67,16 @@ public final class VideoPage implements ConfigEntryPoint {
                 .setTooltip(text("nacre.distant.auto_import.tip")).setDefaultValue(defaults.autoImport()).setImpact(OptionImpact.LOW)
                 .setEnabledProvider(s -> s.readBooleanOption(enabled),enabled)
                 .setStorageHandler(() -> {}).setBinding(DistantConfig::setAutoImport,DistantConfig::autoImport));
+        group.addOption(ui.createBooleanOption(id("distant_seed_gen")).setName(text("nacre.distant.seed_gen"))
+                .setTooltip(text("nacre.distant.seed_gen.tip")).setDefaultValue(defaults.seedGen()).setImpact(OptionImpact.MEDIUM)
+                .setEnabledProvider(s -> s.readBooleanOption(enabled),enabled)
+                .setStorageHandler(() -> {}).setBinding(DistantConfig::setSeedGen,DistantConfig::seedGen));
+        group.addOption(ui.createEnumOption(id("distant_curvature"),DistantConfig.Curvature.class)
+                .setName(text("nacre.distant.curvature")).setTooltip(text("nacre.distant.curvature.tip"))
+                .setElementNameProvider(v -> text("nacre.distant.curvature."+v.name().toLowerCase(Locale.ROOT)))
+                .setDefaultValue(defaults.curvature()).setImpact(OptionImpact.LOW)
+                .setEnabledProvider(s -> s.readBooleanOption(enabled),enabled)
+                .setStorageHandler(() -> {}).setBinding(DistantConfig::setCurvature,DistantConfig::curvature));
         return group;
     }
 

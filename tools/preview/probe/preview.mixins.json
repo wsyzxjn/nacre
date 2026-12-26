@@ -1,0 +1,16 @@
+{
+  "required": true,
+  "package": "preview.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "client": [
+    "Track",
+    "Record",
+    "Screen",
+    "FilmTimer",
+    "Lantern",
+    "LightReadback"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

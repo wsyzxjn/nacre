@@ -2,7 +2,7 @@ package dev.nacre;
 
 import com.mojang.blaze3d.platform.NativeImage;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
-import dev.nacre.distant.DistantMesher;
+import dev.nacre.distant.DistantTileMesher;
 import dev.nacre.distant.DistantStyleTable;
 import dev.nacre.distant.DistantStyleTable.FaceSpec;
 import dev.nacre.distant.DistantStyleTable.StyleSpec;
@@ -160,7 +160,7 @@ final class DistantAppearance {
         }
     }
 
-    int waterDepthMeta(BlockState state) {
+    static int waterDepthMeta(BlockState state) {
         FluidState fluid = state.getFluidState();
         if (fluid.isEmpty()) return 0;
         if (fluid.isSource() || fluid.isFalling()) return 3;
@@ -277,7 +277,8 @@ final class DistantAppearance {
             int tileId = bakeSpriteTile(sprite, state, darkened);
 
             int flags = DistantStyleTable.packFaceFlags(
-                    tintKind, cutout, translucent, false, emissive, doubleSided, noShade, hasOverlay, emission, topInset);
+                    tintKind, cutout, translucent, false, emissive, doubleSided, noShade, hasOverlay, emission, topInset)
+                    | (isLeaves ? DistantStyleTable.FLAG_LEAVES : 0);
             faceSpecs[f] = new FaceSpec(tileId, flags);
 
             sig.append(sprite.contents().name()).append('|').append(flags).append(darkened ? 'd' : 'n').append(';');
@@ -308,7 +309,7 @@ final class DistantAppearance {
 
         FaceSpec[] faceSpecs = new FaceSpec[6];
         for (int f = 0; f < 6; ++f) {
-            boolean waterTop = isWater && f == DistantMesher.FACE_UP;
+            boolean waterTop = isWater && f == DistantTileMesher.FACE_UP;
             int flags = DistantStyleTable.packFaceFlags(
                     tintKind,
                     false,

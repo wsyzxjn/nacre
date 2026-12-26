@@ -1,0 +1,29 @@
+{
+  "quality": "EXTREME",
+  "style": "CINEMATIC",
+  "adjustments": {},
+  "images": {},
+  "advanced": [
+    "WATER_OPTICS",
+    "STORM_CLOUDS",
+    "MOUNTAIN_SHADOWS",
+    "CLOUD_REFLECTIONS",
+    "DYNAMIC_LIGHTS",
+    "VOLUME_LIGHT",
+    "ENTITY_SHADOWS",
+    "WATER_WAKES",
+    "RAY_SHADOWS",
+    "ENTITY_REFLECTIONS",
+    "WET_SURFACES",
+    "SURFACE_DETAIL",
+    "BLOCK_SHADOWS",
+    "GLOSSY_REFLECTIONS",
+    "MULTI_BOUNCE",
+    "PLAYER_SHADOWS",
+    "SOFT_SHADOWS",
+    "SOFT_WATER",
+    "CLOUD_SHADOWS",
+    "ATMOSPHERE",
+    "BLOCK_LIGHTS"
+  ]
+}

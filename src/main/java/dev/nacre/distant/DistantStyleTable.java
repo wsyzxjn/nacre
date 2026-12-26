@@ -9,8 +9,8 @@ import java.util.List;
 import java.util.Map;
 
 public final class DistantStyleTable {
-    public static final int MAX_STYLES = BrickPos.STYLE_MASK + 1;
-    public static final int MAX_BIOMES = BrickPos.BIOME_MASK + 1;
+    public static final int MAX_STYLES = TilePos.STYLE_MASK + 1;
+    public static final int MAX_BIOMES = TilePos.BIOME_MASK + 1;
 
     public static final int TINT_NONE = 0;
     public static final int TINT_GRASS = 1;
@@ -28,6 +28,7 @@ public final class DistantStyleTable {
     public static final int FLAG_HAS_OVERLAY = 1 << 9;
     public static final int EMISSION_SHIFT = 10;
     public static final int INSET_SHIFT = 14;
+    public static final int FLAG_LEAVES = 1 << 18;
 
     public static final byte CLASS_AIR = 0;
     public static final byte CLASS_OPAQUE = 1;

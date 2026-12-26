@@ -312,13 +312,13 @@ struct RasterColumn {
     BatchLayers layers;
     vector<Section> terrain, translucent;
 
-    void rebuild(std::map<Origin, RawMesh> &sources, int coordinate) {
+    void rebuild(std::map<Origin, RawMesh> &sources, int coordinate, int width) {
         Allocations allocations;
         terrain.clear();
         translucent.clear();
         for (auto &layer : layers) layer.clear();
         auto entry = sources.lower_bound({coordinate, INT32_MIN, INT32_MIN});
-        for (; entry != sources.end() && entry->first[0] == coordinate; ++entry) {
+        for (; entry != sources.end() && entry->first[0] < coordinate + width; ++entry) {
             auto &source = entry->second;
             allocations.push_back(source.owner);
             source.appendBatches(layers);
@@ -334,6 +334,7 @@ struct Stream {
     Stream(Texture waves, Texture clouds, Texture blue) : scene(waves, clouds, blue) {}
     std::map<Origin, RawMesh> sources;
     std::map<int, RasterColumn> columns;
+    int columnWidth = 16;
     id<MTLResidencySet> sortedResidency = nil;
     NSUInteger rasterBytes = 0;
     vector<Origin> modified, upcoming;
@@ -470,17 +471,36 @@ struct Stream {
         }
     }
 
+    // Metal allows 32 residency sets per command buffer. Leave room for the frame, the drawable
+    // and sorted transparency, even when both terrain passes use the same command buffer.
+    static constexpr int maxColumns = 14;
+
+    void invalidateColumns() {
+        // Group adjacent X columns without changing the traversal order. Align to world coordinates
+        // so a moving camera only invalidates groups with actual uploads or removals.
+        int extent = sources.empty() ? 0 : sources.rbegin()->first[0] - sources.begin()->first[0];
+        int width = 16;
+        while (extent > (maxColumns - 1) * width) width *= 2;
+        if (columnWidth != width) {
+            columnWidth = width;
+            columns.clear();
+            for (const auto &entry : sources) columns.try_emplace(entry.first[0] & -width);
+        } else {
+            for (const auto &origin : modified) columns[origin[0] & -width].residency = nil;
+        }
+    }
+
     // Only the main view obeys Sodium's visibility mask. Keep the original
     // complete lists for shadows, and leave transparency sorting independent.
     bool publishRaster(simd_float3 eye, const SectionVisibility &mask, float range) {
         bool changed = !modified.empty();
         if (changed) {
-            for (const auto &origin : modified) columns[origin[0]].residency = nil;
+            invalidateColumns();
             std::array<size_t, 2> counts = {};
             rasterBytes = 0;
             translucent.clear();
             for (auto &[coordinate, column] : columns) {
-                if (!column.residency) column.rebuild(sources, coordinate);
+                if (!column.residency) column.rebuild(sources, coordinate, columnWidth);
                 rasterBytes += column.residency.allocatedSize;
                 translucent.insert(translucent.end(), column.translucent.begin(), column.translucent.end());
                 for (uint layer = 0; layer < 2; ++layer) counts[layer] += column.layers[layer].size();

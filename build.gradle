@@ -90,7 +90,7 @@ tasks.register('compileShaderCheck', Exec) {
 }
 def shader = layout.buildDirectory.file('shaders/terrain.metal')
 tasks.register('worldShaders') {
-    def inputsMSL = files('native/features.h', 'native/terrain.metal', 'native/post.metal', 'native/atmosphere.metal', 'native/distant.metal')
+    def inputsMSL = files('native/features.h', 'native/terrain.metal', 'native/post.metal', 'native/atmosphere.metal', 'native/distant.metal', 'native/distant_gen.metal')
     inputs.files inputsMSL
     outputs.file shader
     doLast {

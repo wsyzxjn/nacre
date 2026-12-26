@@ -20,6 +20,8 @@ Nacre connects to RenderPearl through a native Metal 4 backend and uses Sodium f
 | ![Pier lighting and block light shadows](docs/assets/preview-night-shadows.webp) | ![Nether lava and heat haze](docs/assets/preview-nether.webp) |
 | **Path traced** · Pier lighting & block light shadows | **Extreme** · Nether lava & rising heat haze |
 
+On a Mac with the preview assets installed, run `./tools/preview/record` to reshoot the film and update the benchmark results. See the [recording guide (Chinese)](tools/preview/README.md).
+
 ## Comparison with Iris Shaders
 
 Using Iris + Mellow on macOS as an example. Other shader packs vary in features and performance.
@@ -28,7 +30,7 @@ Using Iris + Mellow on macOS as an example. Other shader packs vary in features 
 | --- | --- | --- |
 | Rendering backend | Vulkan (via MoltenVK) | Native Metal 4 |
 | Lighting & reflections | Shadow maps, screen-space reflections | Hardware ray tracing, entity reflections, block light shadows & multi-bounce GI |
-| Distant terrain | Requires a separate LOD mod | Built-in 5-level LOD terrain with singleplayer region auto-import |
+| Distant terrain | Requires a separate LOD mod | Nine LOD levels, singleplayer region import and seed-based terrain estimates |
 | Image reconstruction | Shader-provided AA & scaling options | MetalFX Spatial & Temporal upscaling, RT denoising & frame generation |
 | Graphics configuration | Select and configure shader packs in Iris | Live preview, preset import/export, path tracing & photo accumulation |
 
@@ -38,7 +40,10 @@ Using Iris + Mellow on macOS as an example. Other shader packs vary in features 
 - Minecraft: Java Edition `26.4` and ARM64 Java 25 or later.
 - Fabric Loader `0.20.1` and Sodium `0.9.4+mc26.4`.
 
-Download the release JAR (and optional `.sha256` checksum) from [GitHub Releases](https://github.com/wsyzxjn/nacre/releases) and place it in your instance's `mods` directory. To try the latest `main` development build, sign in to GitHub and download and extract `nacre-jar` from [GitHub Actions](https://github.com/wsyzxjn/nacre/actions/workflows/ci.yml), or [build from source](#building).
+Place the Nacre JAR in your instance's `mods` directory.
+
+- **Development builds** — Sign in to GitHub, open the latest successful [CI run](https://github.com/wsyzxjn/nacre/actions/workflows/ci.yml) on `main`, then download and extract `nacre-jar`. Artifacts expire after 14 days. You can also [build from source](#building).
+- **Tagged releases** — When available, download the JAR and matching `.sha256` file from [GitHub Releases](https://github.com/wsyzxjn/nacre/releases). Run `shasum -a 256 -c <filename>.jar.sha256` in the download directory to verify the JAR.
 
 Do not enable Iris, Pure Metal, Voxy, Nvidium, Distant Horizons, or other rendering backends alongside Nacre. See [fabric.mod.json](native/game/fabric.mod.json) for the full conflict list.
 
@@ -46,7 +51,7 @@ Do not enable Iris, Pure Metal, Voxy, Nvidium, Distant Horizons, or other render
 
 - Press `I` in-world to open the **Graphics & style** editor, or open **Video Settings → Nacre Metal**.
 - Defaults to the **Balanced** quality tier and **Original** style. Switch to **Extreme** for the full lighting, water, and weather suite; for still screenshots, pick **Path traced** and enable **Photo accumulation** under **Extra**.
-- **Distant Terrain (Experimental)** is disabled by default; when enabled, it defaults to 128 chunks, and you can adjust **Distant Detail**, **Half-Resolution Cache**, and **Auto-Import Singleplayer Regions** in Video Settings.
+- **Distant Terrain (Experimental)** is off by default. Once enabled, the radius defaults to 256 chunks and can range from 32 to 2048. In supported singleplayer worlds, **GPU Seed Generation** estimates unexplored terrain. Structures and player edits appear once the actual chunks load or are imported.
 - The **Resolution** and **Performance and display** groups provide render scale, MetalFX Spatial/Temporal upscaling, **MetalFX frame generation**, and **HDR highlights**. Frame generation is off by default and adds roughly one frame of latency; it works best in fullscreen or GPU-bound scenes.
 - Enabling **PBR materials** reads LabPBR 1.3 normal and specular maps from resource packs. Configuration files and presets are stored in `<instance>/config/nacre/`.
 
@@ -60,7 +65,11 @@ On an Apple Silicon Mac with JDK 25 and Xcode (including the macOS 26 SDK), run 
 ./gradlew build
 ```
 
-This compiles the native library and shaders and runs the unit test suite (including shader compilation checks and live GPU readback tests, so a Metal 4-capable Mac is required). The packaged mod is written to `build/libs/nacre-<version>.jar`. Gradle fetches Sodium from Modrinth Maven by default; for offline or local dependencies, see [Build Notes](native/README.md#构建) (Chinese).
+This builds the native library, packages the shaders and runs the test suite. CI skips GPU tests when no compatible device is available. Run the full suite on a Metal 4-capable Mac to verify shader compilation and GPU readback. The packaged mod is written to `build/libs/nacre-<version>.jar`. Gradle fetches Sodium from Modrinth Maven by default; for offline or local dependencies, see [Build Notes](native/README.md#构建) (Chinese).
+
+### Automated releases
+
+Pushes to `main` run [CI](.github/workflows/ci.yml). Pushing a version tag on the intended commit triggers [Release](.github/workflows/release.yml). The tag must be `v` followed by the full `version` in that commit's [fabric.mod.json](native/game/fabric.mod.json), including the `+mc` suffix. The workflow validates the tag, builds and tests the mod, then publishes the JAR and SHA-256 checksum. Versions with a prerelease identifier such as `-beta` are marked as prereleases.
 
 ## Acknowledgements & License
 

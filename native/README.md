@@ -39,12 +39,15 @@ Java 实现在 [dev.nacre.metal](../src/main/java/dev/nacre/metal/)，原生入�
 
 ## 内置远景地形
 
-内置远景由 `src/main/java/dev/nacre/distant/` 与 `native/game/`、`native/distant.metal` 共同实现：
+常规视距决定真实区块的渲染范围，远景视距从相机所在位置计算总半径。以常规 12 区块、远景 128 区块为例，近处绘制真实区块，外侧用简化瓦片延伸到约 128 区块。提高远景视距不会扩大模拟距离。远景细节控制各级瓦片的切换距离。
 
-- **五级 LOD 砖块与缓存**：按 32³ 单元组织 LOD 0–4 砖块；单人缓存写入 `<world>/nacre-lod/<dimension>/`（格式版本 4，含 `.nlod`、`palette.dat`、`imported.dat`），多人缓存在实例 `nacre-lod/servers/<host>/<dimension>/`。单人模式下 `DistantRegionScanner` 通过只读前后双检快照后台导入已有 `.mca` 区域。
-- **会话与调度**　`DistantWorld` 负责渲染线程上的绘制与上传，`DistantSession` 管理砖块、磁盘缓存和网格队列，`DistantImporter` 导入单人存档。首次构建的网格分给后台线程池，反复更新的网格合并后单线程构建。
-- **样式表与图集**：`DistantAppearance` 与 `DistantStyleTable` 从方块碰撞箱、游戏纹理与群系探针自动烘焙独立的 5 级线性空间 Mipmap 远景图集，在样式变化时经 Metal 4 compute blit 上传至 `MTLStorageModePrivate` 纹理。
-- **绘制与缓存复用**　按屏幕空间焦距与细节档位划分 LOD。粗级网格保留砖块边界的实心方块面，避免相邻网格细分时露出空隙。近景遮罩按区段高度分层，结合已上传的网格与当帧可见性进行裁剪。交界处保留 3 格重叠带，由深度测试决定遮挡。砖块边界的方块或光照变化时，同步更新受影响的相邻网格。半宽高模式仅在投影、覆盖范围和缓存时效均满足要求时复用远景。配置保存在 `config/nacre/distant.json`。
+内置远景由 `src/main/java/dev/nacre/distant/`、`native/game/`、`native/distant.metal` 和 `native/distant_gen.metal` 共同实现。
+
+- **九级二维柱状瓦片与缓存**　`TilePos` 将全高度地形划成 `32×32` 列的瓦片，LOD 0–8 只改变水平步长，垂直坐标以一格为单位。网格含 64 B 头、带一圈邻列并对齐到 8 B 的 34×34 群系表，以及每个四边形 8 B 的数据。降采样以每组 2×2 的首个已知列为基准，保留水陆类别，按多数决定是否保留树冠和冠下空间。单人存档的已探索数据写入 `<world>/nacre-lod/<dimension>/`，多人写入 `nacre-lod/servers/<host>/<dimension>/`。单人模式下 `DistantRegionScanner` 只读扫描已有的 `.mca` 区域。种子推算结果不落盘，真实瓦片完整后再接管显示。
+- **Metal 4 种子生成**　`SeedGenCompiler` 把 MC 26.4 的噪声路由和群系查询编译为 GPU 程序，按群系采样表面材质。`distant_gen.hpp` 在独立的双槽异步队列上依次运行 `seedgenCells`、`seedgenColumns` 和 `seedgenMesh`。网格器每张瓦片用一个 32 线程 SIMD 组并行合并顶底面和侧墙。主世界从预估高度附近每次向上探两个密度单元，再逐格向下找地表，细级插值地面高度。下界和末地对密度进行三线性插值，每列最多保留四段实心层。树种、密度和高度取自群系地物配置，树的位置和形态为近似值。生成的树干在 LOD 0–2 保持一格宽，同一棵树在不同层级使用相同的树根坐标，颜色和阴影共用同一套几何。再远的层级合并树冠与地面。峡谷雕刻、湖泊、结构和玩家改造需等真实区块导入。遇到 GPU 无法编译的噪声节点或不支持的网格时，`SeedGenCpu` 使用原版采样器生成数据。
+- **会话与调度**　`DistantWorld` 在渲染线程上派发生成任务并同步网格。`DistantSession` 管理瓦片、磁盘缓存与网格队列，`DistantImporter` 导入单人存档。关闭种子生成后跳过生成器编译。第一人称使用望远镜时，按开镜完成后的视野提前请求细级，按当前投影绘制，镜外按普通视野预加载。开镜期间 GPU 同时只处理一批，最多 8 张，平时最多两批，每批 32 张。粗级采样为空的区域仍可在近处细分。
+- **样式表与图集**　`DistantAppearance` 与 `DistantStyleTable` 从方块碰撞箱、游戏纹理与群系探针自动烘焙独立的 5 级线性空间 Mipmap 远景图集，在样式变化时经 Metal 4 compute blit 上传至 `MTLStorageModePrivate` 纹理。
+- **绘制与缓存复用**　按屏幕空间焦距（支持望远镜/缩放动态细化）与细节档位自顶向下划分 2D 四叉树，LOD 细分时通过 Bayer 4×4 抖动平滑交叉淡入淡出。片元着色支持逐像素双线性 `biomeGrid` 群系混合、多步视差树叶、4-tap 各向异性 mipmap 采样与可选球面世界曲率（`curvature`）。近景遮罩按整列检查与逐片元掩码裁剪，交界处保留 3 格重叠带由深度测试裁决。配置保存在 `config/nacre/distant.json`。
 
 ## 构建
 
@@ -55,8 +58,10 @@ Java 实现在 [dev.nacre.metal](../src/main/java/dev/nacre/metal/)，原生入�
 make -f native/Makefile game
 ```
 
-- `./gradlew build`：编译、运行单元测试（含宿主和世界着色器编译校验及实机 GPU 读回测试）并输出完整主包至 `build/libs/`（原生中间文件在 `build/metal/`）。
+- `./gradlew build`：编译、运行单元测试并输出完整主包至 `build/libs/`（原生中间文件在 `build/metal/`）。
 - `make -f native/Makefile game`：构建主包并复制到 `OUT`（默认 `build/native`）。
+
+完整验证需要支持 Metal 4 的实机。缺少兼容设备时，后端读回、着色器编译和种子生成的 GPU 测试会标记为跳过。可在 `build/reports/tests/test/index.html` 或 CI 的 `test-report` 中核对跳过项。
 
 ## JVM 调试参数
 
@@ -66,7 +71,7 @@ make -f native/Makefile game
 | `-Dnacre.prewarmMovingBlocks=false` | 关闭移动方块特征的首次预热，默认开启 |
 | `-Dnacre.distant.enabled=true` | 覆盖配置开关内置远景地形（实验性），默认关闭并按 `config/nacre/distant.json` 读取 |
 | `-Dnacre.distant.half=false` | 切换为全分辨率直绘远景，默认开启半宽高重投影缓存 |
-| `-Dnacre.distant.range=128` | 覆盖远景视距（32–256 区块，步长 8）；另支持 `detail` 与 `autoImport` |
+| `-Dnacre.distant.range=256` | 覆盖远景视距（32–2048 区块，步长 16）；另支持 `detail`、`autoImport`、`seedGen` 与 `curvature`（`OFF`、`SUBTLE`、`EARTH`、`PLANET`） |
 | `-Dnacre.frameInterpolation=true` | 强制开启 MetalFX 插帧。显式设置此参数后，游戏内开关只读。 |
 | `-Dnacre.hdrHighlights=true` | 在支持 HDR 的显示器上启用高光。节能模式下暂停。 |
 | `-Dnacre.profile=true` | 输出渲染帧、呈现帧和插帧统计 |

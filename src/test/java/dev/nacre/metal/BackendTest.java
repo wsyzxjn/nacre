@@ -23,16 +23,7 @@ class BackendTest {
             | GpuTexture.USAGE_COPY_DST | GpuTexture.USAGE_TEXTURE_BINDING;
 
     @BeforeAll static void open() throws IOException {
-        String library = System.getProperty("nacre.driver");
-        Assumptions.assumeTrue(library != null, "Run with Gradle to provide the native library");
-        System.load(library);
-        String name;
-        try {
-            name = Bridge.probe();
-        } catch (IllegalStateException unavailable) {
-            Assumptions.abort(unavailable.getMessage());
-            return;
-        }
+        String name = MetalTestSupport.requireDevice();
         try (var shader = Objects.requireNonNull(BackendTest.class.getResourceAsStream("/assets/nacre/host.metal"))) {
             gpu = new Driver(name, new GpuDebugOptions(0,false,true,false,false,true), shader.readAllBytes());
         }

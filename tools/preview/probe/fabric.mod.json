@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "preview_camera",
+  "version": "1",
+  "environment": "client",
+  "mixins": [
+    "preview.mixins.json"
+  ]
+}

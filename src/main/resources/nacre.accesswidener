@@ -11,3 +11,23 @@ accessible field com/mojang/blaze3d/pipeline/RenderTarget colorTextureView Lcom/
 accessible field com/mojang/blaze3d/pipeline/RenderTarget depthTexture Lcom/mojang/renderpearl/api/textures/GpuTexture;
 accessible field com/mojang/blaze3d/pipeline/RenderTarget depthTextureView Lcom/mojang/renderpearl/api/textures/GpuTextureView;
 accessible field net/minecraft/client/renderer/LevelRenderer entityOutlineTarget Lcom/mojang/blaze3d/pipeline/RenderTarget;
+
+# SeedGen worldgen inspection for Metal 4 compute compilation.
+accessible field net/minecraft/world/level/levelgen/RandomState densityFunctionCompiler Lnet/minecraft/world/level/levelgen/densityfunction/DensityFunctionCompiler;
+accessible field net/minecraft/world/level/levelgen/densityfunction/DensityFunctionCompiler context Lnet/minecraft/world/level/levelgen/densityfunction/DensityFunction$CompileContext;
+accessible field net/minecraft/world/level/levelgen/synth/GradientNoise perms [B
+accessible field net/minecraft/world/level/levelgen/synth/GradientNoise offsetX D
+accessible field net/minecraft/world/level/levelgen/synth/GradientNoise offsetY D
+accessible field net/minecraft/world/level/levelgen/synth/GradientNoise offsetZ D
+accessible class net/minecraft/world/level/levelgen/synth/NoiseStack$Layer
+accessible field net/minecraft/world/level/levelgen/synth/NoiseStack layers [Lnet/minecraft/world/level/levelgen/synth/NoiseStack$Layer;
+accessible field net/minecraft/world/level/levelgen/synth/SmearedPerlinNoise fudgeYScale D
+accessible method net/minecraft/world/level/biome/MultiNoiseBiomeSource parameters ()Lnet/minecraft/world/level/biome/Climate$ParameterList;
+accessible field net/minecraft/world/level/biome/TheEndBiomeSource end Lnet/minecraft/core/Holder;
+accessible field net/minecraft/world/level/biome/TheEndBiomeSource highlands Lnet/minecraft/core/Holder;
+accessible field net/minecraft/world/level/biome/TheEndBiomeSource midlands Lnet/minecraft/core/Holder;
+accessible field net/minecraft/world/level/biome/TheEndBiomeSource islands Lnet/minecraft/core/Holder;
+accessible field net/minecraft/world/level/biome/TheEndBiomeSource barrens Lnet/minecraft/core/Holder;
+accessible field net/minecraft/world/level/biome/FixedBiomeSource biome Lnet/minecraft/core/Holder;
+accessible field net/minecraft/world/level/levelgen/material/MaterialSystem clayBands [Lnet/minecraft/world/level/block/state/BlockState;
+accessible field net/minecraft/world/level/levelgen/material/MaterialSystem clayBandsOffsetNoise Lnet/minecraft/world/level/levelgen/synth/Noise;

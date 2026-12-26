@@ -1642,7 +1642,15 @@ fragment half4 volumetricClouds(ScreenPosition input [[stage_in]], constant Reso
     uint2 tile = uint2(input.position.xy) >> 3u;
     uint turn = (tile.x & 1u) | (((tile.x ^ tile.y) & 3u) << 1u);
     bool carried = reuse && turn != (frame & 7u);
-    if (reuse && !carried && (((frame >> 3u) + (tile.x >> 1u)) & 1u) != 0u) {
+    float parallaxSpread = 0.f;
+    if (reuse) {
+        float2 pNear = priorCloud(direction * max(span.x, 6.f), uniforms);
+        float2 pFar = priorCloud(direction * (span.x + span.y), uniforms);
+        parallaxSpread = (pNear.x < 0.f || pFar.x < 0.f) ? 8.f
+            : length((pNear - pFar) / (uniforms.size.xy * 2.f));
+        if (parallaxSpread > 1.25f) carried = false;
+    }
+    if (reuse && !carried && parallaxSpread <= 1.25f && (((frame >> 3u) + (tile.x >> 1u)) & 1u) != 0u) {
         // The resolve skips clouds behind terrain. Refresh those once in sixteen frames, ready for when they reappear.
         float3 seen = uniforms.cloudMap * float3(input.uv, 1.f);
         float2 pixel = uniforms.size.xy, place = seen.xy / seen.z;
@@ -1762,6 +1770,7 @@ fragment half4 volumetricClouds(ScreenPosition input [[stage_in]], constant Reso
             half4 prior = cloudPrev.sample(smoothEdge, prevUV, level(0));
             float alphaDiff = abs(float(result.a - prior.a));
             float blend = mix(0.32f, 0.65f, saturate(smoothstep(0.f, 6.f, motion) + smoothstep(0.25f, 0.65f, alphaDiff) * 0.45f));
+            blend = max(blend, mix(0.32f, 0.92f, smoothstep(0.5f, 3.5f, parallaxSpread)));
             result = mix(prior, result, half(blend));
         }
     }

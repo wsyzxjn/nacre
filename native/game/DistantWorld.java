@@ -1,10 +1,13 @@
 package dev.nacre;
 
-import dev.nacre.distant.BrickPos;
+import com.mojang.logging.LogUtils;
 import dev.nacre.distant.DistantConfig;
-import dev.nacre.distant.DistantMesher;
 import dev.nacre.distant.DistantProjection;
+import dev.nacre.distant.DistantTileMesher;
 import dev.nacre.distant.DistantTracker;
+import dev.nacre.distant.SeedGenProgram;
+import dev.nacre.distant.TilePos;
+import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongSet;
@@ -19,6 +22,7 @@ import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.multiplayer.ServerData;
+import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.client.renderer.state.level.LevelRenderState;
 import net.minecraft.client.server.IntegratedServer;
 import net.minecraft.core.SectionPos;
@@ -38,19 +42,28 @@ import org.joml.Matrix4fc;
 public final class DistantWorld {
     private static final int MAX_UPLOADS_PER_FRAME = 64;
     private static final int MAX_UPLOAD_BYTES_PER_FRAME = 4 << 20;
-    private static final int MAX_GPU_RESIDENT = 12288;
+    private static final int MAX_GPU_RESIDENT = 24576;
+    private static final int SEEDGEN_GPU_BATCH = 32;
+    private static final int SCOPED_GPU_BATCH = 8;
+    private static final int SEEDGEN_POLL_CAP = 64;
+    private static final int SEEDGEN_RESULT_BYTES = 24;
 
     static {
         DistantConfig.init(FabricLoader.getInstance().getConfigDir());
     }
 
     private final DistantTracker tracker = new DistantTracker();
-    private final ByteBuffer frameBuf = ByteBuffer.allocateDirect(224).order(ByteOrder.nativeOrder());
-    private ByteBuffer keysBuf = ByteBuffer.allocateDirect(4096 * Long.BYTES).order(ByteOrder.nativeOrder());
+    private final ByteBuffer frameBuf = ByteBuffer.allocateDirect(240).order(ByteOrder.nativeOrder());
+    private ByteBuffer drawItemsBuf = ByteBuffer.allocateDirect(4096 * 16).order(ByteOrder.nativeOrder());
     private ByteBuffer shadowKeysBuf = ByteBuffer.allocateDirect(2048 * Long.BYTES).order(ByteOrder.nativeOrder());
     private ByteBuffer uploadBuf = ByteBuffer.allocateDirect(MAX_UPLOAD_BYTES_PER_FRAME + (256 << 10)).order(ByteOrder.nativeOrder());
     private final ByteBuffer removeBuf = ByteBuffer.allocateDirect(512 * Long.BYTES).order(ByteOrder.nativeOrder());
     private ByteBuffer maskBuf = ByteBuffer.allocateDirect(64 * 64).order(ByteOrder.nativeOrder());
+    private final ByteBuffer seedJobsBuf = ByteBuffer.allocateDirect(SEEDGEN_GPU_BATCH * SeedGenProgram.TILE_JOB_BYTES).order(ByteOrder.nativeOrder());
+    private ByteBuffer seedOctavesBuf = ByteBuffer.allocateDirect(SEEDGEN_GPU_BATCH * 256 * SeedGenProgram.TILE_OCTAVE_BYTES).order(ByteOrder.nativeOrder());
+    private final ByteBuffer seedPollBuf = ByteBuffer.allocateDirect(SEEDGEN_POLL_CAP * SEEDGEN_RESULT_BYTES).order(ByteOrder.nativeOrder());
+    private final LongArrayList demandKeys = new LongArrayList(512);
+    private final long[] batchKeys = new long[SEEDGEN_GPU_BATCH];
 
     private final Matrix4f distantProj = new Matrix4f();
     private final Matrix4f distantClip = new Matrix4f();
@@ -63,12 +76,9 @@ public final class DistantWorld {
     private DistantProjection.SectionMask cachedMask;
     private int uploadedStyleRevision = -1;
     private int logFrame;
+    private int seedGenTick;
 
-    public void onChunkLoaded(ClientLevel level, LevelChunk chunk) {
-        DistantSession active = activeSession(level);
-        if (active != null) active.submitOnlineChunk(captureChunk(level, chunk));
-    }
-
+    /** Reads a new or changed chunk again a moment later. Its light arrives after its blocks. */
     public void markChunkDirty(ClientLevel level, int cx, int cz) {
         DistantSession active = activeSession(level);
         if (active != null) active.dirtyOnlineChunks.put(ChunkPos.pack(cx, cz), System.nanoTime());
@@ -141,6 +151,10 @@ public final class DistantWorld {
         active.ensureRegionsAroundCamera(view);
         active.maybeScheduleSave();
 
+        // Upload GPU SeedGen program once, poll completed async GPU tiles, and dispatch top-down demand.
+        float nearEnd = client.options.getEffectiveRenderDistance() * 16f;
+        pumpSeedGen(nativeHandle, active, cfg, eye, projection, viewRotation, focalPx, effH, nearEnd);
+
         // Drain throttled mesh upload/removal batch to native MTLHeap pool.
         syncNativeMeshes(nativeHandle, active, view);
 
@@ -151,7 +165,6 @@ public final class DistantWorld {
         distantClip.set(distantProj).mul(viewRotation);
         DistantProjection.depthTransform(projection, distantProj, depthTransform);
 
-        float nearEnd = client.options.getEffectiveRenderDistance() * 16f;
         var mask = coverage.update(hiddenSections, visibility, eye, nearEnd, reach, distantClip);
         if (cachedMask != mask) {
             cachedMask = mask;
@@ -163,7 +176,7 @@ public final class DistantWorld {
             if (coverage.opened()) openedMaskRevision = cachedMaskRevision;
         }
 
-        // Build 224-byte DistantFrame uniform block.
+        // Build 240-byte DistantFrame uniform block.
         var camera = state.cameraRenderState;
         CardinalLighting cardinal = level.cardinalLighting();
         frameBuf.clear();
@@ -188,11 +201,12 @@ public final class DistantWorld {
                 .putInt(200, cachedMask.minZ() - (anchor.z() >> 4))
                 .putInt(204, cachedMask.depth());
         Sampling.vector(frameBuf, 208, 3f, 0f, 0f, 0f);
+        Sampling.vector(frameBuf, 224, cfg.curvature().strength, nearEnd, effW, effH);
 
         // 1. Far mountain shadows (including offscreen mountains up to 1024 blocks around camera).
         if (VisualOptions.current().advanced().contains(VisualProfile.Feature.MOUNTAIN_SHADOWS)
                 && MetalWorld.needsSunMap(nativeHandle, active.mountainRevision.get())) {
-            LongSet roots = new LongOpenHashSet(active.rootLod4);
+            LongSet roots = new LongOpenHashSet(active.rootTiles);
             LongArrayList casters = DistantTracker.selectMountainCasters(
                     eye.x, eye.z, Math.min(1024f, rangeBlocks), roots, active.residency);
             if (!casters.isEmpty()) {
@@ -215,35 +229,148 @@ public final class DistantWorld {
             padY = (effH + 128f) / effH + 0.04f;
         }
 
-        LongSet roots = new LongOpenHashSet(active.rootLod4);
+        LongSet roots = new LongOpenHashSet(active.rootTiles);
         LongArrayList drawn = tracker.select(eye.x, eye.y, eye.z, rangeBlocks, cfg.detail(), focalPx,
-                roots, active.residency, DistantProjection.frustum(distantClip, padX, padY), cachedMask);
+                active.minWorldY, active.maxWorldY,
+                roots, active.residency, bentView(cfg, padX, padY, nearEnd), cachedMask, System.nanoTime());
 
         // An empty selection goes on as well, or the last image would stay.
-        keysBuf = packLongs(keysBuf, drawn);
+        drawItemsBuf = packDrawItems(drawItemsBuf, drawn, tracker.selectedMeta());
         MetalWorld.distant(nativeHandle, cfg.halfResolution(),
                 cachedMaskRevision, cachedMask.width(), cachedMask.height() * cachedMask.depth(), maskBuf,
-                frameBuf, keysBuf, drawn.size());
+                frameBuf, drawItemsBuf, drawn.size());
 
         ++logFrame;
         if (logFrame == 1 || logFrame % 240 == 0) {
             int opaque = 0, water = 0;
-            int[] lodCounts = new int[BrickPos.LOD_COUNT];
+            int[] lodCounts = new int[TilePos.LOD_COUNT];
             for (int i = 0; i < drawn.size(); ++i) {
                 long k = drawn.getLong(i);
-                ++lodCounts[BrickPos.lod(k)];
+                ++lodCounts[TilePos.lod(k)];
                 DistantSession.GpuMeshInfo info = active.gpuMeshes.get(k);
                 if (info != null) {
                     opaque += info.opaque();
                     water += info.water();
                 }
             }
-            System.err.printf("NACRE_DISTANT resident=%d drawn=%d opaque=%d water=%d styles=%d biomes=%d heap=%d imported=%d/%d lods=%d/%d/%d/%d/%d tiles=%d%n",
+            LogUtils.getLogger().info("NACRE_DISTANT resident={} drawn={} opaque={} water={} heap={} imported={}/{} synth={} real={} empty={} roots={} foc={} eye=({},{},{}) mask={}x{}x{}@({},{},{}) lods={}/{}/{}/{}/{}/{}/{}/{}/{}",
                     active.gpuMeshes.size(), drawn.size(), opaque, water,
-                    active.styles.styleCount(), active.styles.biomeCount(), MetalWorld.distantHeapBytes(nativeHandle),
+                    MetalWorld.distantHeapBytes(nativeHandle),
                     active.importer.importedRegions.get(), active.importer.totalRegions,
-                    lodCounts[0], lodCounts[1], lodCounts[2], lodCounts[3], lodCounts[4],
-                    active.styles.tileCount());
+                    active.syntheticTiles.size(), active.realTiles.size(), active.emptyMeshes.size(), active.rootTiles.size(),
+                    Math.round(focalPx), Math.round(eye.x), Math.round(eye.y), Math.round(eye.z),
+                    cachedMask.width(), cachedMask.height(), cachedMask.depth(),
+                    cachedMask.minX(), cachedMask.minY(), cachedMask.minZ(),
+                    lodCounts[0], lodCounts[1], lodCounts[2], lodCounts[3],
+                    lodCounts[4], lodCounts[5], lodCounts[6], lodCounts[7], lodCounts[8]);
+        }
+    }
+
+    private DistantProjection.View bentView(DistantConfig.Values cfg, float padX, float padY, float nearEnd) {
+        return new DistantProjection.View(DistantProjection.frustum(distantClip, padX, padY), cfg.curvature().strength, nearEnd);
+    }
+
+    private void pumpSeedGen(long nativeHandle, DistantSession active, DistantConfig.Values cfg,
+                             Vec3 eye, Matrix4fc projection, Matrix4fc viewRotation, float focalPx, int renderHeight, float nearEnd) {
+        if (!active.seedGenActive()) return;
+        SeedGenProgram program = active.seedGenProgram;
+        if (program != null) {
+            if (!active.seedGenUploaded) {
+                ByteBuffer packed = program.packProgramBuffer();
+                MetalWorld.distantSeedGenProgram(nativeHandle, packed, packed.remaining());
+                active.seedGenUploaded = true;
+            }
+            int done = MetalWorld.distantSeedGenPoll(nativeHandle, seedPollBuf, SEEDGEN_POLL_CAP);
+            if (done > 0) {
+                seedPollBuf.position(0);
+                for (int i = 0; i < done; ++i) {
+                    int base = i * SEEDGEN_RESULT_BYTES;
+                    long key = seedPollBuf.getLong(base);
+                    int opaque = seedPollBuf.getInt(base + 8);
+                    int water = seedPollBuf.getInt(base + 12);
+                    active.onGpuSeedGenCompleted(key, opaque, water);
+                }
+            }
+            if (!MetalWorld.distantSeedGenReady(nativeHandle)) return;
+        }
+
+        int limit = program != null ? SEEDGEN_GPU_BATCH : 8;
+        Minecraft client = Minecraft.getInstance();
+        float requested = focalPx;
+        if (client.getCameraEntity() instanceof AbstractClientPlayer player && player.isScoping()
+                && client.options.getCameraType().isFirstPerson()) {
+            // Camera.tickFov approaches this angle over several ticks. Request the final cone up front,
+            // leaving the actual drawing to the current projection. Two large batches stall frame submission.
+            if (program != null && !active.seedGenInFlight.isEmpty()) return;
+            float fov = client.options.fov().get() * player.getFieldOfViewModifier(true, client.options.fovEffectScale().get().floatValue());
+            requested = Math.max(focalPx, DistantProjection.focalPixels(renderHeight, fov));
+            limit = Math.min(limit, SCOPED_GPU_BATCH);
+        }
+        float rangeBlocks = cfg.rangeBlocks();
+        DistantProjection.distantProjection(projection, rangeBlocks, distantProj);
+        distantClip.set(distantProj).mul(viewRotation);
+        float pad = 1.45f * focalPx / requested;
+        tracker.collectDemand(eye.x, eye.y, eye.z, rangeBlocks, cfg.detail(), requested,
+                active.minWorldY, active.maxWorldY, active.residency, bentView(cfg, pad, pad, nearEnd), demandKeys);
+        if (demandKeys.isEmpty() && ((++seedGenTick & 3) == 0)) {
+            float background = Math.min(focalPx, DistantProjection.focalPixels(renderHeight, client.options.fov().get()));
+            tracker.collectDemand(eye.x, eye.y, eye.z, rangeBlocks, cfg.detail(), background,
+                    active.minWorldY, active.maxWorldY, active.residency, null, demandKeys);
+        }
+        if (demandKeys.isEmpty()) return;
+
+        int batchCount = 0;
+        for (int targetLod = TilePos.MAX_LOD; targetLod >= 0 && batchCount < limit; --targetLod) {
+            int picked = 0;
+            while (batchCount < limit) {
+                long bestKey = 0L;
+                double bestDist = Double.POSITIVE_INFINITY;
+                int bestIdx = -1;
+                for (int i = 0; i < demandKeys.size(); ++i) {
+                    long k = demandKeys.getLong(i);
+                    if (k == TilePos.INVALID || TilePos.lod(k) != targetLod) continue;
+                    if (active.realTiles.contains(k)) {
+                        if (!active.gpuMeshes.containsKey(k) && !active.emptyMeshes.contains(k)
+                                && !active.pendingUploads[targetLod].containsKey(k)) {
+                            active.dirtyMeshes[targetLod].add(k);
+                            active.schedulePump();
+                        }
+                        demandKeys.set(i, TilePos.INVALID);
+                        continue;
+                    }
+                    if (active.seedGenInFlight.contains(k)) {
+                        demandKeys.set(i, TilePos.INVALID);
+                        continue;
+                    }
+                    double d = DistantTracker.distanceToTile(k, eye.x, eye.z);
+                    if (d < bestDist) {
+                        bestDist = d;
+                        bestKey = k;
+                        bestIdx = i;
+                    }
+                }
+                if (bestIdx < 0) break;
+                demandKeys.set(bestIdx, TilePos.INVALID);
+                batchKeys[batchCount++] = bestKey;
+                ++picked;
+            }
+            if (picked > 0 && targetLod >= 5) break;
+        }
+        if (batchCount == 0) return;
+
+        if (program != null) {
+            int neededOctBytes = batchCount * Math.max(1, program.octaves.length) * SeedGenProgram.TILE_OCTAVE_BYTES;
+            if (seedOctavesBuf.capacity() < neededOctBytes) {
+                seedOctavesBuf = ByteBuffer.allocateDirect(Math.max(neededOctBytes, seedOctavesBuf.capacity() * 2))
+                        .order(ByteOrder.nativeOrder());
+            }
+            program.packBatch(batchKeys, batchCount, seedJobsBuf, seedOctavesBuf);
+            if (MetalWorld.distantSeedGenDispatch(nativeHandle, seedJobsBuf, seedJobsBuf.remaining(),
+                    seedOctavesBuf, seedOctavesBuf.remaining(), batchCount)) {
+                for (int i = 0; i < batchCount; ++i) active.seedGenInFlight.add(batchKeys[i]);
+            }
+        } else {
+            for (int i = 0; i < batchCount; ++i) active.submitCpuSeedGen(batchKeys[i]);
         }
     }
 
@@ -258,10 +385,26 @@ public final class DistantWorld {
         return buf;
     }
 
+    private static ByteBuffer packDrawItems(ByteBuffer buf, LongArrayList keys, IntArrayList metas) {
+        int bytes = keys.size() * 16;
+        if (buf.capacity() < bytes) {
+            buf = ByteBuffer.allocateDirect(Math.max(bytes, buf.capacity() * 2)).order(ByteOrder.nativeOrder());
+        }
+        buf.clear();
+        for (int i = 0; i < keys.size(); ++i) {
+            buf.putLong(keys.getLong(i));
+            buf.putInt(i < metas.size() ? metas.getInt(i) : 0);
+            buf.putInt(0);
+        }
+        buf.flip();
+        return buf;
+    }
+
     private void ensureSession(long nativeHandle, ClientLevel level, Minecraft client, Vec3 eye) {
-        if (session != null && sessionLevel == level) return;
+        boolean current = session != null && session.seedGen == DistantConfig.seedGen();
+        if (current && sessionLevel == level) return;
         Path cacheDir = resolveCacheDirectory(level, client);
-        if (session != null && session.dimension == level.dimension() && session.storage.directory().equals(cacheDir)) {
+        if (current && session.dimension == level.dimension() && session.storage.directory().equals(cacheDir)) {
             sessionLevel = level;
             return;
         }
@@ -285,7 +428,7 @@ public final class DistantWorld {
             for (int dx = -r; dx <= r; ++dx) {
                 int cx = cx0 + dx;
                 int cz = cz0 + dz;
-                if (next.diskRegions.contains(BrickPos.regionKey(0, (cx >> 1) >> 3, (cz >> 1) >> 3))) continue;
+                if (next.diskRegions.contains(TilePos.regionKey(0, (cx >> 1) >> 3, (cz >> 1) >> 3))) continue;
                 LevelChunk chunk = source.getChunk(cx, cz, ChunkStatus.FULL, false);
                 if (chunk != null) next.submitOnlineChunk(captureChunk(level, chunk));
             }
@@ -322,10 +465,15 @@ public final class DistantWorld {
             for (Long keyObj : active.gpuMeshes.keySet()) {
                 if (evicted >= 256) break;
                 long key = keyObj;
-                int lod = BrickPos.lod(key);
-                double cullDist = Math.min((view.rangeChunks() + 48) * 16.0, view.keepRadius(lod) + BrickPos.brickBlocks(lod) * 2.0);
+                int lod = TilePos.lod(key);
+                double cullDist = Math.min((view.rangeChunks() + 48) * 16.0, view.keepRadius(lod) + TilePos.tileBlocks(lod) * 2.0);
                 if (view.distance(key) > cullDist && active.gpuMeshes.remove(key) != null) {
                     active.pendingRemovals.add(key);
+                    if (active.syntheticTiles.remove(key)) {
+                        active.generated.remove(key);
+                        active.emptyMeshes.remove(key);
+                        if (lod == TilePos.MAX_LOD) active.rootTiles.remove(key);
+                    }
                     ++evicted;
                 }
             }
@@ -335,7 +483,7 @@ public final class DistantWorld {
         int uploadBytes = 0;
         boolean mountainChanged = false;
         uploadBuf.clear();
-        for (int lod = BrickPos.MAX_LOD; lod >= 0
+        for (int lod = TilePos.MAX_LOD; lod >= 0
                 && uploadCount < MAX_UPLOADS_PER_FRAME
                 && uploadBytes < MAX_UPLOAD_BYTES_PER_FRAME; --lod) {
             var map = active.pendingUploads[lod];
@@ -345,7 +493,7 @@ public final class DistantWorld {
                     && uploadCount < MAX_UPLOADS_PER_FRAME
                     && uploadBytes < MAX_UPLOAD_BYTES_PER_FRAME) {
                 var entry = it.next();
-                DistantMesher.MeshResult res = entry.getValue();
+                DistantTileMesher.MeshResult res = entry.getValue();
                 if (!map.remove(entry.getKey(), res)) continue;
                 if (res == null || res.isEmpty() || res.bytes() == null) continue;
                 int needed = 24 + res.bytes().length;
@@ -373,8 +521,9 @@ public final class DistantWorld {
         while (removeBuf.hasRemaining()) {
             Long key = active.pendingRemovals.poll();
             if (key == null) break;
+            if (active.gpuMeshes.containsKey(key)) continue;
             removeBuf.putLong(key);
-            if (BrickPos.lod(key) >= 1) mountainChanged = true;
+            if (TilePos.lod(key) >= 1) mountainChanged = true;
         }
         int removeCount = removeBuf.position() / Long.BYTES;
 

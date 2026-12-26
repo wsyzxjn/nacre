@@ -442,6 +442,86 @@ extern "C" JNIEXPORT jlong JNICALL Java_dev_nacre_MetalWorld_distantHeapBytes(JN
     return (game && game->distant) ? jlong(game->distant->heaps.usedBytes()) : 0;
 }
 
+extern "C" JNIEXPORT void JNICALL Java_dev_nacre_MetalWorld_distantSeedGenProgram(
+        JNIEnv *env, jclass, jlong handle, jobject programBuf, jint bytes) {
+    metal::call(env, [&] {
+        auto *game = reinterpret_cast<Game *>(handle);
+        if (!game) throw std::runtime_error("Invalid Nacre handle");
+        if (!programBuf || bytes <= 0) {
+            if (game->distant) game->distant->seedgen.clear();
+            return;
+        }
+        auto *ptr = env->GetDirectBufferAddress(programBuf);
+        if (!ptr || env->GetDirectBufferCapacity(programBuf) < bytes)
+            throw std::runtime_error("Invalid Nacre SeedGen program buffer");
+        game->distantRenderer().setSeedGenProgram(ptr, size_t(bytes));
+    });
+}
+
+extern "C" JNIEXPORT jboolean JNICALL Java_dev_nacre_MetalWorld_distantSeedGenDispatch(
+        JNIEnv *env, jclass, jlong handle, jobject jobsBuf, jint jobsBytes,
+        jobject octavesBuf, jint octavesBytes, jint count) {
+    return metal::call(env, [&] {
+        auto *game = reinterpret_cast<Game *>(handle);
+        if (!game || count <= 0 || !jobsBuf) return false;
+        auto *jobsPtr = env->GetDirectBufferAddress(jobsBuf);
+        auto *octPtr = octavesBuf ? env->GetDirectBufferAddress(octavesBuf) : nullptr;
+        return game->distantRenderer().dispatchSeedGen(jobsPtr, size_t(jobsBytes), octPtr, size_t(octavesBytes), uint32_t(count));
+    });
+}
+
+extern "C" JNIEXPORT jboolean JNICALL Java_dev_nacre_MetalWorld_distantSeedGenReady(JNIEnv *, jclass, jlong handle) {
+    auto game = reinterpret_cast<Game *>(handle);
+    return (game && game->distant && game->distant->seedgen.hasFreeSlot()) ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jint JNICALL Java_dev_nacre_MetalWorld_distantSeedGenPoll(
+        JNIEnv *env, jclass, jlong handle, jobject outResultsBuf, jint maxResults) {
+    return metal::call(env, [&] {
+        auto *game = reinterpret_cast<Game *>(handle);
+        if (!game || !game->distant || !outResultsBuf || maxResults <= 0) return jint(0);
+        auto *outPtr = reinterpret_cast<SeedGenResult *>(env->GetDirectBufferAddress(outResultsBuf));
+        if (!outPtr || env->GetDirectBufferCapacity(outResultsBuf) < jlong(maxResults) * jlong(sizeof(SeedGenResult)))
+            throw std::runtime_error("Invalid Nacre SeedGen poll buffer");
+        return jint(game->distant->pollSeedGen(outPtr, uint32_t(maxResults)));
+    });
+}
+
+extern "C" JNIEXPORT jlong JNICALL Java_dev_nacre_distant_SeedGenProgram_runStandalone(
+        JNIEnv *env, jclass, jstring shaderPathStr,
+        jobject programBuf, jint programBytes,
+        jobject probeInBuf, jint probeCount,
+        jobject probeOctBuf, jint probeOctBytes,
+        jobject probeOutBuf,
+        jobject tileJobsBuf, jint tileCount,
+        jobject tileOctaveBuf, jint tileOctaveBytes,
+        jobject tileResultsOutBuf,
+        jobject meshesOutBuf, jint meshesCap) {
+    return metal::call(env, [&] {
+        const char *path = env->GetStringUTFChars(shaderPathStr, nullptr);
+        if (!path) throw std::runtime_error("Missing shader path");
+        int64_t elapsed = 0;
+        try {
+            seedgenRunStandalone(
+                path,
+                env->GetDirectBufferAddress(programBuf), size_t(programBytes),
+                probeInBuf ? env->GetDirectBufferAddress(probeInBuf) : nullptr, uint32_t(std::max(0, probeCount)),
+                probeOctBuf ? env->GetDirectBufferAddress(probeOctBuf) : nullptr, size_t(std::max(0, probeOctBytes)),
+                probeOutBuf ? env->GetDirectBufferAddress(probeOutBuf) : nullptr,
+                tileJobsBuf ? env->GetDirectBufferAddress(tileJobsBuf) : nullptr, uint32_t(std::max(0, tileCount)),
+                tileOctaveBuf ? env->GetDirectBufferAddress(tileOctaveBuf) : nullptr, size_t(std::max(0, tileOctaveBytes)),
+                tileResultsOutBuf ? env->GetDirectBufferAddress(tileResultsOutBuf) : nullptr,
+                meshesOutBuf ? env->GetDirectBufferAddress(meshesOutBuf) : nullptr, size_t(std::max(0, meshesCap)),
+                &elapsed);
+        } catch (...) {
+            env->ReleaseStringUTFChars(shaderPathStr, path);
+            throw;
+        }
+        env->ReleaseStringUTFChars(shaderPathStr, path);
+        return jlong(elapsed);
+    });
+}
+
 extern "C" JNIEXPORT jboolean JNICALL Java_dev_nacre_MetalWorld_needsSunMap(
         JNIEnv *, jclass, jlong handle, jlong revision) {
     auto &game = *reinterpret_cast<Game *>(handle);
@@ -487,7 +567,7 @@ extern "C" JNIEXPORT void JNICALL Java_dev_nacre_MetalWorld_distant(
         auto game = reinterpret_cast<Game *>(handle);
         constexpr auto problem = "Invalid Nacre distant frame";
         auto uniforms = metal::values<DistantFrame>(env, frame, 1, problem);
-        auto data = metal::values<uint64_t>(env, sections, count, problem);
+        auto data = metal::values<DistantDrawItem>(env, sections, count, problem);
         if (!game || maskW <= 0 || maskH <= 0) throw std::runtime_error(problem);
         auto mask = metal::values<uint8_t>(env, maskBuf, jlong(maskW) * maskH, problem);
         auto &distant = game->distantRenderer();

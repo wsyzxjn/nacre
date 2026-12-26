@@ -48,7 +48,13 @@ public final class DistantProjection {
             return 514f;
         }
         float focal = 0.5f * Math.max(m00 * renderWidth, m11 * renderHeight);
-        return Math.max(384f, Math.min(920f, focal));
+        return Math.clamp(focal, 384f, 8192f);
+    }
+
+    /** Focal length for an intended vertical field of view, before the camera finishes zooming. */
+    public static float focalPixels(int renderHeight, float fovDegrees) {
+        float focal = (float) (0.5 * renderHeight / Math.tan(Math.toRadians(0.5 * fovDegrees)));
+        return Math.clamp(focal, 384f, 8192f);
     }
 
     public static int visibilityIndex(int column, int row) {
@@ -198,6 +204,22 @@ public final class DistantProjection {
             }
             return true;
         }
+
+        /** True when every section in [x..x+size) x [minSecY..maxSecY] x [z..z+size) is interior (flag == 1). */
+        public boolean isColumnInterior(int x, int minSecY, int maxSecY, int z, int size) {
+            int x0 = x - minX, y0 = minSecY - minY, y1 = maxSecY - minY, z0 = z - minZ;
+            if (x0 < 0 || y0 < 0 || y1 < y0 || z0 < 0 || x0 + size > width || y1 >= height || z0 + size > depth)
+                return false;
+            for (int y = y0; y <= y1; ++y) {
+                for (int dz = 0; dz < size; ++dz) {
+                    int row = (y * depth + z0 + dz) * width + x0;
+                    for (int dx = 0; dx < size; ++dx) {
+                        if (flags[row + dx] != 1) return false;
+                    }
+                }
+            }
+            return true;
+        }
     }
 
     /**
@@ -206,6 +228,20 @@ public final class DistantProjection {
      */
     public static FrustumIntersection frustum(Matrix4fc clip, float padX, float padY) {
         return new FrustumIntersection(new Matrix4f().scaling(1f / padX, 1f / padY, 1f).mul(clip), false);
+    }
+
+    /** A frustum for tiles that sink with distance like in the shader's {@code distantCurvePoint}. */
+    public record View(FrustumIntersection frustum, float curvature, float flatRadius) {
+        public boolean sees(long key, double eyeX, double eyeY, double eyeZ, int minWorldY, int maxWorldY) {
+            int size = TilePos.tileBlocks(TilePos.lod(key));
+            float minX = (float) (TilePos.x(key) * (double) size - eyeX);
+            float minZ = (float) (TilePos.z(key) * (double) size - eyeZ);
+            float bentX = Math.max(0f, Math.max(-minX, minX + size) - flatRadius);
+            float bentZ = Math.max(0f, Math.max(-minZ, minZ + size) - flatRadius);
+            float drop = curvature * (bentX * bentX + bentZ * bentZ);
+            return frustum.testAab(minX, (float) (minWorldY - eyeY) - drop, minZ,
+                    minX + size, (float) (maxWorldY - eyeY), minZ + size);
+        }
     }
 
     public static SectionMask buildSectionMask(LongCollection drawn) {

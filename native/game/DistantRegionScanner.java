@@ -89,7 +89,7 @@ final class DistantRegionScanner {
                 return true;
             }
             ByteBuffer data = ByteBuffer.wrap(bytes);
-            // Visit in 2x2 brick-aligned groups so LOD 0 bricks coalesce naturally.
+            // Visit in 2x2 groups so that the chunks of a LOD 0 tile arrive together.
             for (int slot = 0; slot < 1024; ++slot) {
                 if (cancelled.get()) return false;
                 int lx = ((slot >> 1) & 30) | (slot & 1);

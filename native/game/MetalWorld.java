@@ -97,6 +97,11 @@ public final class MetalWorld {
                                    ByteBuffer removals, int removeCount);
     static native void distantClear(long handle);
     static native long distantHeapBytes(long handle);
+    static native void distantSeedGenProgram(long handle, ByteBuffer program, int bytes);
+    static native boolean distantSeedGenReady(long handle);
+    static native boolean distantSeedGenDispatch(long handle, ByteBuffer jobs, int jobsBytes,
+                                                 ByteBuffer octaves, int octavesBytes, int count);
+    static native int distantSeedGenPoll(long handle, ByteBuffer outResults, int maxResults);
     private static native boolean reproject(long handle, long device, float offsetX, float offsetY, ByteBuffer frame,
                                             long maskRevision, long openedRevision);
     static native boolean needsSunMap(long handle, long terrainRevision);

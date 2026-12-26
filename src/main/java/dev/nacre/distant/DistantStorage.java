@@ -18,8 +18,8 @@ import org.apache.commons.io.function.IOConsumer;
 import org.apache.commons.io.function.IOFunction;
 
 public final class DistantStorage {
-    private static final int MAGIC = 0x4E4C4F44; // 'NLOD'
-    private static final int FORMAT_VERSION = 4;
+    private static final int MAGIC = 0x4E54494C; // 'NTIL'
+    private static final int FORMAT_VERSION = 1;
     private static final int PALETTE_MAGIC = 0x4E50414C; // 'NPAL'
     private static final int IMPORT_MAGIC = 0x4E494D50; // 'NIMP'
 
@@ -35,7 +35,7 @@ public final class DistantStorage {
     }
 
     public Path regionFile(int lod, int rx, int rz) {
-        return directory.resolve("r." + lod + "." + rx + "." + rz + ".nlod");
+        return directory.resolve("r." + lod + "." + rx + "." + rz + ".ntile");
     }
 
     public record PaletteData(List<String> styles, List<DistantStyleTable.BiomeTint> biomes) {}
@@ -93,27 +93,25 @@ public final class DistantStorage {
         });
     }
 
-    public Long2ObjectOpenHashMap<DistantBrick> loadRegion(int lod, int rx, int rz) {
-        Long2ObjectOpenHashMap<DistantBrick> result = new Long2ObjectOpenHashMap<>();
+    public Long2ObjectOpenHashMap<DistantTile> loadRegion(int lod, int rx, int rz) {
+        Long2ObjectOpenHashMap<DistantTile> result = new Long2ObjectOpenHashMap<>();
         return load(regionFile(lod, rx, rz), MAGIC, result, in -> {
             int count = in.readInt();
             if (count <= 0 || count > 65536) return result;
             long[] keys = new long[count];
             int[] compressedLengths = new int[count];
-            int[] uniforms = new int[count];
             for (int i = 0; i < count; ++i) {
                 keys[i] = in.readLong();
                 compressedLengths[i] = in.readInt();
-                uniforms[i] = in.readInt();
             }
             for (int i = 0; i < count; ++i) {
                 int len = compressedLengths[i];
-                if (len == 0) {
-                    result.put(keys[i], new DistantBrick(uniforms[i]));
+                if (len <= 0) {
+                    result.put(keys[i], new DistantTile());
                 } else {
                     byte[] comp = in.readNBytes(len);
                     if (comp.length != len) break;
-                    result.put(keys[i], DistantBrick.fromCompressed(comp, uniforms[i]));
+                    result.put(keys[i], DistantTile.decodeCompressed(comp));
                 }
             }
             return result;
@@ -132,35 +130,28 @@ public final class DistantStorage {
         }
     }
 
-    public void saveRegion(int lod, int rx, int rz, Long2ObjectMap<DistantBrick> updates) {
+    public void saveRegion(int lod, int rx, int rz, Long2ObjectMap<DistantTile> updates) {
         if (updates == null || updates.isEmpty()) return;
 
         synchronized (ioLock) {
-            Long2ObjectOpenHashMap<DistantBrick> merged = loadRegion(lod, rx, rz);
+            Long2ObjectOpenHashMap<DistantTile> merged = loadRegion(lod, rx, rz);
             for (var entry : updates.long2ObjectEntrySet()) {
-                DistantBrick brick = entry.getValue();
-                if (brick == null) merged.remove(entry.getLongKey());
-                else merged.put(entry.getLongKey(), brick);
+                DistantTile tile = entry.getValue();
+                if (tile == null || (tile.isEmpty() && tile.populatedQuadrantMask() == 0)) merged.remove(entry.getLongKey());
+                else merged.put(entry.getLongKey(), tile);
             }
-            if (merged.isEmpty()) return;
-
-            save(regionFile(lod, rx, rz), MAGIC, out -> {
-                // The index precedes all payloads. Retain only the compressed bytes for the second pass.
+            // Publish a zero count when the last tile is removed, or the previous file would resurrect it.
+            Path file = regionFile(lod, rx, rz);
+            if (merged.isEmpty() && !Files.exists(file)) return;
+            save(file, MAGIC, out -> {
                 byte[][] payloads = new byte[merged.size()][];
                 int count = 0;
                 out.writeInt(merged.size());
                 for (var entry : merged.long2ObjectEntrySet()) {
-                    DistantBrick brick = entry.getValue();
-                    byte[] payload = brick.compressedOrNull();
-                    if (payload == null && !brick.isUniform()) {
-                        DistantBrick copy = brick.copy();
-                        copy.compactStorage();
-                        payload = copy.compressedOrNull();
-                    }
+                    byte[] payload = entry.getValue().encodeCompressed();
                     out.writeLong(entry.getLongKey());
-                    out.writeInt(payload == null ? 0 : payload.length);
-                    out.writeInt(payload == null ? brick.uniformVoxel() : brick.nonAirCount());
-                    if (payload != null) payloads[count++] = payload;
+                    out.writeInt(payload.length);
+                    payloads[count++] = payload;
                 }
                 for (int i = 0; i < count; ++i) out.write(payloads[i]);
             });
