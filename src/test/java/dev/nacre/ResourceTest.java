@@ -20,7 +20,8 @@ class ResourceTest {
         for (int kind : new int[]{0, TerrainMaterial.WATER, TerrainMaterial.LEAVES, TerrainMaterial.PLANT,
                 TerrainMaterial.GRASS, TerrainMaterial.GRASS_TOP, TerrainMaterial.EMISSIVE, TerrainMaterial.WOOD,
                 TerrainMaterial.METAL, TerrainMaterial.GLASS, TerrainMaterial.ICE, TerrainMaterial.CRYSTAL,
-                TerrainMaterial.SNOW, TerrainMaterial.POROUS, TerrainMaterial.OBSIDIAN, TerrainMaterial.WATER_INNER}) {
+                TerrainMaterial.SNOW, TerrainMaterial.POROUS, TerrainMaterial.OBSIDIAN, TerrainMaterial.WATER_INNER,
+                TerrainMaterial.RAIL, TerrainMaterial.GRAVEL}) {
             for (int flags = 0; flags < 8; flags++) {
                 int packed = Byte.toUnsignedInt((byte) (kind | flags));
                 assertEquals(kind, packed & TerrainMaterial.MASK);

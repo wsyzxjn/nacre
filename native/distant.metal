@@ -515,12 +515,13 @@ fragment half4 shadeDistant(DistantPixel input [[stage_in]], constant DistantFra
     }
     float skylight = float(skyBits) / 15.f;
     float illumination = projectClouds ? cloudLight(point, skylight, light, cloudShade) : 1.f;
-    if (mountainShadows) illumination *= 1.f - 0.49f * mountainCover(input.relative, light, mountains, 0.f) * skylight;
+    if (mountainShadows) illumination *= 1.f - mountainCover(input.relative, light, mountains, 0.f) * (surface ? 0.49f * skylight : 1.f);
 
     if (surface) {
         float3 base = waterBase(tintColor * input.light, light);
-        float2 change = swell(point.xz, frame.settings.z, waves) * (0.11f * (1.f - smoothstep(192.f, 512.f, distance)));
-        float3 waterColor = openWater(point, input.relative / max(distance, 1e-4f), base, skylight, change, light, panorama, cloudLayers) * illumination;
+        float2 change = swell(point.xz, frame.settings.z, waves) * (farSwell * (1.f - smoothstep(192.f, 512.f, distance)));
+        float3 waterColor = openWater(point, input.relative / max(distance, 1e-4f), base, skylight, change,
+                                      illumination, light, panorama, cloudLayers);
         if (physicalAir) {
             waterColor = applyAerial(waterColor, input.relative, distance, 0.f, fallbackHaze, light);
             if (rangeFog > 0.f) waterColor = mix(waterColor, horizonHaze, rangeFog);
@@ -590,7 +591,16 @@ fragment half4 shadeDistant(DistantPixel input [[stage_in]], constant DistantFra
     color.rgb *= input.light;
     if (light.settings.x) return color;
 
-    float3 lit = float3(color.rgb * color.rgb) * illumination;
+    half3 diffuse = color.rgb * color.rgb;
+    if (light.haze.w) {
+        // Distant faces are ordered -Y, +Y, -Z, +Z, -X, +X.
+        half side = (face & 1u) ? 1.h : -1.h;
+        half angle = half(light.sun[(face / 2u + 1u) % 3u]) * side;
+        half share = isLeaves ? 0.5h + 0.5h * abs(angle) : max(0.h, angle);
+        diffuse = expose(diffuse, dayExposure(face < 2u ? side : 0.h, share, half(skylight), half(illumination),
+                                              !(fFlags & 256u), light));
+    }
+    float3 lit = float3(diffuse);
     if (emissive) {
         float boost = (float((fFlags >> 10u) & 15u) / 15.f) * light.look.material.w;
         lit = max(lit, float3(albedo * albedo) * boost);

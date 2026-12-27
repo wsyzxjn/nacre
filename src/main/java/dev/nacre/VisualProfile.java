@@ -62,11 +62,11 @@ public record VisualProfile(Quality quality, Style style, Map<Control, Integer> 
             Map.entry(Control.WATER_TINT, 118), Map.entry(Control.SATURATION, 88), Map.entry(Control.BLOOM, 55),
             Map.entry(Control.TONE_MAPPING, 132), Map.entry(Control.SHAFTS, 68))),
         CINEMATIC(Map.ofEntries(
-            Map.entry(Control.SKY_TINT, 117), Map.entry(Control.SCATTERING, 135), Map.entry(Control.SUN_SIZE, 120),
-            Map.entry(Control.CLOUD_DENSITY, 119), Map.entry(Control.WARMTH, 135), Map.entry(Control.AMBIENT, 91),
-            Map.entry(Control.WATER_TINT, 134), Map.entry(Control.REFLECTIONS, 120), Map.entry(Control.BLOOM, 125),
-            Map.entry(Control.CONTRAST, 134), Map.entry(Control.SATURATION, 91), Map.entry(Control.SPECULAR, 135),
-            Map.entry(Control.TONE_MAPPING, 145), Map.entry(Control.SHAFTS, 164), Map.entry(Control.OCCLUSION, 123))),
+            Map.entry(Control.SKY_TINT, 106), Map.entry(Control.SCATTERING, 108), Map.entry(Control.SUN_SIZE, 108),
+            Map.entry(Control.CLOUD_DENSITY, 105), Map.entry(Control.WARMTH, 112), Map.entry(Control.CLARITY, 108),
+            Map.entry(Control.WATER_TINT, 105), Map.entry(Control.REFLECTIONS, 106), Map.entry(Control.BLOOM, 84),
+            Map.entry(Control.CONTRAST, 112), Map.entry(Control.SATURATION, 98), Map.entry(Control.SPECULAR, 108),
+            Map.entry(Control.TONE_MAPPING, 118), Map.entry(Control.SHAFTS, 112), Map.entry(Control.OCCLUSION, 104))),
         DREAMY(Map.ofEntries(
             Map.entry(Control.SKY_TINT, 70), Map.entry(Control.SCATTERING, 142), Map.entry(Control.SUN_SIZE, 138),
             Map.entry(Control.WARMTH, 122), Map.entry(Control.AMBIENT, 119), Map.entry(Control.SHADOW_SOFTNESS, 155),

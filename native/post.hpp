@@ -106,6 +106,7 @@ struct Post {
     } sky, glow, contact;
     uint writeIndex = 0, cloudIndex = 0, cloudFrames = 0;
     bool valid = false, wet = false;
+    float timeAboveWater = 1.f;
 
     Post(Compilation &pipelines, uint quality, bool lut, uint flags) : tier(quality) {
         auto options = qualityOptions(quality, false, flags);
@@ -127,7 +128,10 @@ struct Post {
         if (flags & fogLighting) pipelines.add(scatter, computeDescriptor(@"integrateFog"));
     }
 
-    void reset() { valid = sky.valid = glow.valid = contact.valid = false; }
+    void reset() {
+        valid = sky.valid = glow.valid = contact.valid = false;
+        timeAboveWater = 1.f;
+    }
 
     bool projectFog(const View &view, const Lighting &light, const LocalLights &sources,
                     const LightField &field, float reach, simd_float3x3 &map) const {
@@ -200,12 +204,22 @@ struct Post {
         }
         Resolve params = {};
         const auto &look = light.look;
-        params.color = {look.color.x, look.color.y, look.color.z, look.color.w};
+        params.color = look.color;
         params.effects = {light.haze.w * (1.f - light.settings.x), look.effects.y,
                           std::min(0.21f, 0.14f * look.effects.z), 0.84f * look.effects.w};
         params.water = light.look.water.xy;
         auto shift = view.eyeTime.xyz - previous.eyeTime.xyz;
         bool underwater = light.settings.x != 0.f;
+        // Briefly attenuate the first view through the water film. Do not
+        // mix differently refracted histories or rebuild the tone LUT.
+        if (underwater) timeAboveWater = 0.f;
+        else if (timeAboveWater < 1.f) {
+            float dt = view.eyeTime.w - previous.eyeTime.w;
+            timeAboveWater = dt < 0.f || simd_length_squared(shift) > 16.f ? 1.f : timeAboveWater + dt;
+        }
+        float day = light.haze.w ? light.skyFactors.x * light.sun.w : 0.f;
+        params.color.x = underwater ? 1.f + 0.16f * day
+            : 1.f - 0.50f * day * (1.f - simd_smoothstep(0.f, 0.34f, timeAboveWater));
         params.eyeTime = view.eyeTime;
         params.weather = light.weather;
         params.solar = light.sun;
@@ -324,7 +338,7 @@ struct Post {
             finishScreen(encoder);
             contact = current;
         }
-        simd_float4 tone = {params.color.x, params.tone.x, params.tone.y, params.color.z};
+        simd_float4 tone = {look.color.x, params.tone.x, params.tone.y, params.color.z};
         if (!tones || simd_any(tone != toned)) {
             if (!tones) tones = volumeImage(MTLPixelFormatRGB10A2Unorm, 64, 64, 64);
             auto encoder = computePass(command, @"Nacre tone table");

@@ -6,13 +6,38 @@
 ./tools/preview/record
 ```
 
+想同时看这次改动对画面的影响，可以传入已保存的 Nacre JAR。请使用同一 Minecraft 版本、支持当前录制接口和预设的本地构建。
+
+```sh
+./tools/preview/record --before /path/to/nacre-before.jar
+```
+
+脚本在构建前复制旧包，额外启动一次隐藏客户端，按相同轨迹录制落日湖面、日间河谷和樱林。独立的 12 秒对照里，分割线左边是传入的旧包，右边是工作树构建。两侧保持原始画幅、相同机位、日照和着色时间。旧包只参与画面对照，正片仍然使用本轮测得的 Nacre、Unbound 和 Photon 帧率。
+
 只看动态光源改动时，可以单独重录从樱林进入矿道、跟车抵达熔岩湖的 20 秒。这个模式会拍下两个维度的重合镜头并合成同一段连续画面，跳过全屏跑分。
 
 ```sh
 ./tools/preview/record --cave-only
 ```
 
+单独检查水面倒影时，传入同版本的旧 JAR。脚本录制日光、树影、浅滩三组左右对照。两侧各从原生 1440p 截取相同的 640×720 区域，以最近邻放大两倍，按原速播放。每段先静止 1.2 秒，缓移 2 秒，再停下 0.8 秒。隔离存档中清除活动实体并冻结模拟，着色时间每帧推进 1/60 秒。此模式跳过跑分，预留约 27 GB，输出 12 秒无声的 `Nacre-Water-1440p60.mp4` 和带原图、轨迹与逐栏抽查结果的 `Nacre-Water-Capture.zip`。
+
+```sh
+./tools/preview/record --water-only /path/to/nacre-before.jar
+```
+
+证据包的 `metrics.json` 只统计每段移镜前、停稳后的原始裁切区。以 8 位 RGB 的 Rec. 709 亮度计算，中心帧同时比前后帧亮或暗超过 24 级，算一次单帧突变。`jump24Per10000` 为每万像素每个可判定时刻的突变次数，`meanP999` 为逐帧亮度第 99.9 百分位的平均值。真实的波峰反光也可能触发突变，需结合画面和高光变化判断。
+
+还可以一次重录日照、材质、天气与水体的 32 秒同机位对照。
+
+```sh
+./tools/preview/record --lighting-only /path/to/nacre-before.jar
+```
+
+该模式使用四个隔离客户端，预留约 99 GB。每段 4 秒，依次为日间河谷、林下、远山、浅滩、降雨、矿道、出水与日落。两侧取同一位置的 1280×1440 原始像素，左旧右新，原速播放，不放大、不单独调色。室外使用电影风格和 128 区块远景，矿道沿用正片的第一人称灯光分镜。水面随时间推进，室外粒子和实体可能不同。导出无声的 `Nacre-Lighting-1440p60.mp4` 和 `Nacre-Lighting-Capture.zip`，后者包含原始抽帧、两侧实际机位、灯光和对齐数据。此模式不跑分。
+
 - `--check` 检查固定输入，生成分镜，编译 Nacre、拍摄模组与字幕工具，随后退出。
+- `--before <JAR>` 在完整流程上增加新旧实录，额外预留约 12 GB。`--before`、`--lighting-only`、`--water-only`、`--cave-only` 互斥。
 - `--keep-raw` 保留未压缩的 RGBA 读回文件。默认在交付校验成功后删除这些文件。
 - `--studio <目录>` 或 `NACRE_PREVIEW_HOME` 指定包含 `inputs/` 的素材库。默认使用 Minecraft 所在卷的 `Video/Nacre`。
 
@@ -61,6 +86,7 @@
 
 - `Nacre-Metal-1440p60.mp4` 与 `Nacre-Metal-1080p60.mp4` 是完整预览片。
 - `Nacre-Shader-Comparison.mp4` 与 `Nacre-Dynamic-Light.mp4` 是独立片段，各附一张预览图。
+- 传入 `--before` 时还会输出 `Nacre-Before-After.mp4` 和同名封面。两个 JAR 的摘要保存在证据包的 `build.json`，旧包的实际机位保存在 `camera/before/`。校验时按分割线的实际位置取两侧可见区域，避开字幕和分隔线，分别与源帧和前后帧比对。`alignment.json` 保留各次抽查的区域与误差。
 - `Nacre-RenderBench.zip` 含六份计时报告、逐帧时长、测量汇总、全幅原始 RGB 静帧、输入轨迹、实际机位和动态光记录。`camera/mine/*-actors.csv` 记录玩家、手持道具、矿车和灯笼，`*-lights.csv` 记录 Nacre 实际选中的动态光，`continuity.json` 记录接点校验。单拍矿道时导出 `Nacre-Mine-Capture.zip`。
 
 如录制中断或校验失败，从终端输出的批次目录查看 `takes/<镜头>/game.log`、`progress.json`、`checks.json` 和 `edit/*.log`。修复原因后重新运行入口。失败批次的原始画面可能占用较大空间，确认不再需要诊断后可单独清理该批次。

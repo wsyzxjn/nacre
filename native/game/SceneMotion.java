@@ -1,5 +1,6 @@
 package dev.nacre;
 
+import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -7,6 +8,7 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.BiomeColors;
 import net.minecraft.client.renderer.state.level.SkyRenderState;
 import net.minecraft.core.BlockPos;
+import net.minecraft.util.LightCoordsUtil;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.vehicle.boat.AbstractBoat;
 import net.minecraft.world.level.biome.Biome;
@@ -144,10 +146,47 @@ public final class SceneMotion {
         }
         float elapsed = lastTick < 0 ? 0 : (float) Math.max(0, now - lastTick);
         data.putFloat(12, elapsed > 0 ? 1f / elapsed : 0);
-        wetness = lastTick < 0 ? rain : Math.clamp(rain, wetness - elapsed / 700f, wetness + elapsed / 90f);
+        wetness = lastTick < 0 ? rain : moisture(wetness, rain, elapsed, climate[0], climate[1]);
         lastTick = now;
         Sampling.vector(data, WEATHER, rain, wetness, overworld ? level.getThunderLevel(partial) : 0,
                 overworld ? Math.min(level.getSkyFlashTime() / 2f, 1f) : 0);
+    }
+
+    static float moisture(float current, float rain, float ticks, float temperature, float humidity) {
+        // Keep water after the last drops. Warm, dry air clears it sooner.
+        float drying = Math.clamp(0.9f + 0.5f * temperature - 0.55f * humidity, 0.48f, 1.75f);
+        return Math.clamp(rain, current - ticks * drying / 700f, current + ticks / 100f);
+    }
+
+    public static void shapeRain(ByteBuffer source, int count, float radius, float intensity) {
+        var format = DefaultVertexFormat.PARTICLE;
+        int stride = format.getVertexSize();
+        int position = format.getElement("Position").offset();
+        int color = format.getElement("Color").offset();
+        int light = format.getElement("UV2").offset();
+        var vertices = source.slice().order(ByteOrder.nativeOrder());
+        float wind = 0.055f + 0.065f * intensity;
+        for (int i = 0; i < count; ++i) {
+            int first = 4 * i * stride;
+            int pos = first + position;
+            float bottom = Math.min(vertices.getFloat(pos + 4), vertices.getFloat(pos + 2 * stride + 4));
+            float x = (vertices.getFloat(pos) + vertices.getFloat(pos + stride)) * 0.5f;
+            float z = (vertices.getFloat(pos + 8) + vertices.getFloat(pos + stride + 8)) * 0.5f;
+            float squared = x * x + z * z;
+            float fade = Math.clamp(1f - squared / (radius * radius), 0f, 1f) * Math.min(1f, 0.35f * squared);
+            int packed = vertices.getInt(first + light);
+            float illumination = Math.max(LightCoordsUtil.sky(packed), LightCoordsUtil.block(packed)) / 15f;
+            float opacity = (0.44f + 0.20f * illumination) * fade;
+            for (int j = 0; j < 4; ++j) {
+                int offset = first + j * stride;
+                int p = offset + position, c = offset + color;
+                float drift = (vertices.getFloat(p + 4) - bottom) * wind;
+                vertices.putFloat(p, vertices.getFloat(p) - drift);
+                vertices.putFloat(p + 8, vertices.getFloat(p + 8) - drift * 0.25f);
+                vertices.put(c + 2, (byte) Math.round(Byte.toUnsignedInt(vertices.get(c + 2)) * 0.72f));
+                vertices.put(c + 3, (byte) Math.round(Byte.toUnsignedInt(vertices.get(c + 3)) * opacity));
+            }
+        }
     }
 
     ByteBuffer frame(Matrix4fc rotation, Matrix4fc projection, float jitterX, float jitterY) {

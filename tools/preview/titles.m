@@ -105,10 +105,25 @@ static void result(double x, NSNumber *fps) {
 }
 int main(int argc, const char **argv) {
     @autoreleasepool {
+        if (argc == 2 && !strcmp(argv[1], "--water")) {
+            start(154);
+            NSFont *label = face(@"PingFangSC-Medium", 42);
+            words(@"修正前", label, paper(.98), 3, 72, 55, 0, YES);
+            words(@"修正后", label, paper(.98), 3, W / 2 + 72, 55, 0, YES);
+            words(@"2×  局部    ·    原速", face(@"PingFangSC-Medium", 34), paper(.95), 2, W - 72, 58, 1, YES);
+            end(@"water");
+            return 0;
+        }
         start(180);
         words(@"多色动态光源", face(@"PingFangSC-Medium", 42), paper(.97), 6, 132, 38, 0, YES);
         end(@"lantern");
         if (argc == 1) return 0;
+        start(168);
+        NSFont *version = face(@"PingFangSC-Medium", 42);
+        words(@"改动前", version, paper(.97), 4, 85, 68, 0, YES);
+        words(@"改动后", version, paper(.97), 4, W - 85, 68, 1, YES);
+        end(@"versions");
+        if (!strcmp(argv[1], "--versions")) return 0;
         scrim();
         start(340);
         words(@"NACRE", face(@"AvenirNext-Medium", 122), paper(1), 45, W / 2, 126, .5, YES);

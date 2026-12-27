@@ -25,6 +25,8 @@ SIZE = (2560, 1440)
 # All transition overlaps are extra frames captured at source, never held frames.
 CLOUD_OUT = 36
 GLIDE_OUT = 20
+WIPE_TRAVEL = 0.36  # Maximum distance of the version divider from the center, in screen widths.
+WIPE_HALF_PERIOD = 2  # Seconds between passes through the center.
 GROVE_OUT = 36
 BEND = 11 * FPS
 BEND_OVERLAP = 84

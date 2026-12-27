@@ -287,19 +287,29 @@ def measure(folder, plan, log):
     }
 
 
+def synchronize(takes, cameras, names):
+    traces = {}
+    for b in cameras:
+        for k in names:
+            values = [{i: x for i, x in row.items() if i != "ns"} for row in trace(takes / b, k)]
+            assert traces.setdefault(k, values) == values, f"{b} out of sync at {k}"
+    print(f"{sum(map(len, traces.values()))} synchronized camera samples including handles", flush=True)
+
+
 def collect(work, cave_only):
     continuity(work / "takes", cave_only)
     if cave_only:
         return {}
     takes = work / "takes"
-    traces = {}
     data = {}
     hardware = set()
+    cameras = list(SHADERS)
+    if (takes / "before").is_dir():
+        for file in ("plan.json", "suite.json"):
+            assert read(takes / "before" / file) == read(takes / "nacre" / file)
+        cameras.append("before")
+    synchronize(takes, cameras, [s["id"] for s in VIEWS["scenes"]])
     for b in SHADERS:
-        for scene in VIEWS["scenes"]:
-            k = scene["id"]
-            values = [{i: x for i, x in row.items() if i != "ns"} for row in trace(takes / b, k)]
-            assert traces.setdefault(k, values) == values, f"{b} out of sync at {k}"
         runs = [read(takes / f"bench-{letter}-{b}/metrics.json") for letter in ("a", "b")]
         for run in runs:
             e = read(work / run["report"] / "report.json")["environment"]
@@ -313,5 +323,4 @@ def collect(work, cave_only):
     assert len(hardware) == 1
     assert (takes / "unbound/iris-clock.csv").read_bytes() == (takes / "photon/iris-clock.csv").read_bytes()
     write(work / "edit/results.json", data)
-    print(f"{sum(map(len, traces.values()))} synchronized camera samples including handles", flush=True)
     return data

@@ -19,6 +19,8 @@ from plans import (
     STAGES,
     SUN_OUT,
     VIEWS,
+    WIPE_HALF_PERIOD,
+    WIPE_TRAVEL,
     read,
 )
 from sound import mix
@@ -110,12 +112,14 @@ class Segment:
             + f"overlay=x='(W-w)/2':y='{y}':eof_action=pass:repeatlast=0:format=gbrp:alpha=straight"
         )
 
-    def encode(self, main):
+    def encode(self, main, tag=None):
         fx = self.f(
             main
-            + f"trim=end_frame={self.frames},settb=1/60,setpts=N,setsar=1,scale=out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd+full_chroma_int,format=yuv420p"
+            + f"trim=end_frame={self.frames},settb=1/60,setpts=N,setsar=1,"
+            "scale=out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd+full_chroma_int,"
+            "format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709"
         )
-        tag = self.name
+        tag = tag or self.name
         tagfile = self.root / "edit" / f"{tag}.mp4"
         (self.root / "edit" / f"{tag}.filters").write_text(";\n".join(self.filters))
         args = [
@@ -189,21 +193,36 @@ class Segment:
         assert frames == self.frames
 
 
+def glides(s, shader):
+    # Extend the two outgoing flights by a third of a second. Rendering
+    # handles are excluded from the separate four-second benchmark windows.
+    length = 4 * FPS
+    lake, river, trees = [
+        s.raw(shader, k["id"], 0, length + (GLIDE_OUT if i < 2 else 0))
+        for i, k in enumerate(VIEWS["scenes"])
+    ]
+    valley = s.dissolve(lake, river, length, GLIDE_OUT)
+    return s.dissolve(valley, trees, 2 * length, GLIDE_OUT)
+
+
+def revision(root):
+    s = Segment(root, "comparison")
+    before, after = glides(s, "before"), glides(s, "nacre")
+    # Move the matte, keeping both cameras at the original screen coordinates.
+    size = f"{s.w}x{s.h}:r={FPS}:d={seconds(s.frames)}"
+    x = f"W*(0.5+{WIPE_TRAVEL}*sin(PI*t/{WIPE_HALF_PERIOD}))"
+    black = s.f(f"color=c=black:s={size},format=gbrp")
+    white = s.f(f"color=c=white:s={size},format=gbrp")
+    mask = s.f(black + white + f"overlay=x='{x}-W':y=0:format=gbrp,format=gbrp")
+    split = s.f(after + before + mask + "maskedmerge=planes=7")
+    seam = s.f(f"color=c=white@0.8:s=4x{s.h}:r={FPS}:d={seconds(s.frames)},format=rgba")
+    split = s.f(split + seam + f"overlay=x='{x}-2':y=0:format=gbrp")
+    s.encode(s.title(split, "versions", 0, s.frames, 0, 0, "H-h"), tag="revision")
+
+
 def comparison(root):
     s = Segment(root, "comparison")
-
-    def panel(shader):
-        # Extend the two outgoing flights by a third of a second. Rendering
-        # handles are excluded from the separate four-second benchmark windows.
-        length = 4 * FPS
-        lake, river, trees = [
-            s.raw(shader, k["id"], 0, length + (GLIDE_OUT if i < 2 else 0))
-            for i, k in enumerate(VIEWS["scenes"])
-        ]
-        valley = s.dissolve(lake, river, length, GLIDE_OUT)
-        return s.dissolve(valley, trees, 2 * length, GLIDE_OUT)
-
-    panes = [panel(shader) for shader in SHADERS]
+    panes = [glides(s, shader) for shader in SHADERS]
     # Every column shows the middle 852 pixels of the full 2560x1440 render, with two 2px separators.
     left = s.f(panes[0] + "crop=854:1440:854:0,drawbox=x=852:y=0:w=2:h=1308:c=0xd6d5d3:t=fill,format=gbrp")
     right = s.f(panes[2] + "crop=854:1440:852:0,drawbox=x=0:y=0:w=2:h=1308:c=0xd6d5d3:t=fill,format=gbrp")
@@ -294,6 +313,8 @@ def compose(work, inputs, results):
     arc = s.f(arc + "fade=t=in:s=0:n=27")
     s.encode(s.title(arc, "intro", 18, 200, 46, 40, "(H-h)/2"))
     comparison(work)
+    if (work / "takes/before").is_dir():
+        revision(work)
     gate(work)
     s = Segment(work, "sunset")
     s.encode(s.raw("finale", "peak", ICE_IN, ICE_IN + s.frames, hz=120, exposure="single"))

@@ -213,21 +213,29 @@ inline half diffuseShare(half3 normal, half3 beam, uint material) {
     return leafy(material) ? 0.5h + 0.5h * abs(angle) : max(0.h, angle);
 }
 
-// Sun, sky and clouds on a surface, relative to its lightmap color.
-inline half3 dayExposure(half3 normal, uint material, half skylight, half transmission, constant Environment &light) {
-    half3 indirect = mix(half3(0.63h, 0.59h, 0.55h), half3(0.61h, 0.714h, 0.88h), normal.y * 0.5h + 0.5h) * half(light.look.lighting.y);
-    half3 direct = half3(light.sunlight.xyz) * 0.79h * diffuseShare(normal, half3(light.sun.xyz), material);
-    half3 exposure = mix(half3(1), indirect + direct, skylight * half(light.sunlight.w));
-    if (projectClouds && !moonlit(light)) exposure *= transmission;
-    return exposure * mix(half(light.look.lighting.w), 1.h, skylight);
+// Retain sky fill in shadow. Directional visibility belongs to the beam,
+// not to light arriving from the rest of the hemisphere.
+inline half3 dayExposure(half up, half facing, half skylight, half visibility, bool shadedFace, constant Environment &light) {
+    // Block vertex colors already darken vertical faces for the vanilla sky.
+    // Relax that bias for directional light. Crossed plant quads are unshaded.
+    half side = shadedFace ? 1.h - abs(up) : 0.h;
+    // The upper hemisphere is cool. Downward faces see warmer ground
+    // bounce. Keep the open-sky peak while separating sunlight from shade.
+    half3 sky = mix(half3(0.64h, 0.56h, 0.44h), half3(0.57h, 0.71h, 0.94h), up * 0.5h + 0.5h);
+    half3 indirect = sky * (half(light.look.lighting.y) * (1.h + 0.36h * side));
+    half3 direct = half3(light.sunlight.xyz) * ((2.54h + 2.38h * side) * facing * visibility);
+    return mix(half3(1), indirect + direct, skylight * half(light.sunlight.w))
+         * mix(half(light.look.lighting.w), 1.h, skylight);
+}
+
+inline half3 expose(half3 color, half3 exposure) {
+    return color * exposure / (1.h + color * max(exposure - 1.h, 0.h));
 }
 
 inline half3 moonExposure(half3 normal, uint material, half skylight, half visibility, constant Environment &light) {
     half3 beam = half3(light.moonlight.rgb) * 1.28h * diffuseShare(normal, half3(-light.sun.xyz), material);
     return mix(half3(1.h), half3(0.78h, 0.86h, 1.02h) + beam, skylight * half(light.moonlight.w) * visibility);
 }
-
-constant half3 mountainTone = half3(0.57h, 0.51h, 0.4h);
 
 // How much of a place is up to the sun map, and not to the mountain map around it.
 inline float sunMapShare(float3 receiver, float distance, constant Environment &light) {
@@ -271,8 +279,8 @@ struct Pixel {
     half3 along [[flat, function_constant(relief)]], down [[flat, function_constant(relief)]];
     float3 receiver [[function_constant(land)]];
     half mountain [[function_constant(projectMountains)]];
-    // Daylight relative to the lightmap, and what the air in between leaves of a color and adds to it.
-    half3 exposure [[function_constant(litFace)]];
+    // The face's share of sunlight, and what the air in between leaves of a color and adds to it.
+    half facing [[flat, function_constant(litFace)]];
     half3 clear [[function_constant(land)]], haze [[function_constant(land)]];
 };
 using Terrain = metal::mesh<Pixel, void, 128, 64, topology::triangle>;
@@ -403,8 +411,7 @@ using Terrain = metal::mesh<Pixel, void, 128, 64, topology::triangle>;
                 local = sunMapShare(pixel.receiver, distance, light);
             }
             if (projectMountains) pixel.mountain = half(mountainCover(relative, light, mountains, local));
-            pixel.exposure = 1.h;
-            if (faceLight && light.haze.w) pixel.exposure = dayExposure(normal, material, pixel.skylight, pixel.transmission, light);
+            if (faceLight) pixel.facing = diffuseShare(normal, half3(light.sun.xyz), material);
             Air air = {1.h, 0.h};
             if (!light.settings.x) air = airBetween(relative, distance, 0.f, light.haze.rgb * light.haze.rgb, light);
             pixel.clear = airTint(air.clear, light);
@@ -433,7 +440,7 @@ inline uint packNormal(float3 normal) {
 }
 
 // The light of the open sky by the packed normal, for leaves from entry 32 on. See FaceLight in terrain.mm.
-struct FaceLight { half4 day[64], moon[64]; };
+struct FaceLight { half2 day[64]; half4 moon[64]; };
 
 // A gray transmittance, and the square root of the light that the air adds.
 inline uint packAir(Air air) {
@@ -479,11 +486,16 @@ inline uint packAir(Air air) {
     for (uint index = 0; index < 6; ++index) output.set_index(lane * 6 + index, lane * 4 + corners[index]);
 }
 
+constant float waterTraceThreshold = 0.08f;
+
 inline float waterFresnel(float cosine) {
     float grazing = 1.f - saturate(cosine);
     float square = grazing * grazing;
     return 0.028f + 0.972f * square * square * grazing;
 }
+
+constant float nearSwell = 0.67f;
+constant float farSwell = 0.24f;
 
 inline float2 swell(float2 position, float time, texture2d<half> water) {
     float2 uv = (position + time * float2(0.85f, 0.45f)) / float2(84, 56);
@@ -696,7 +708,7 @@ inline Air nonOverworldAir(float3 relative, float distance, float rangeFog, floa
     return {half(1.f - amount), half3(target * amount)};
 }
 
-inline float3 daylightSky(float3 direction, constant Environment &light, texture2d<half> panorama) {
+inline float3 daylightSky(float3 direction, constant Environment &light, texture2d<half> panorama, bool discVisible = true) {
     if (light.haze.w == 0.f) return otherWorld ? nonOverworldSky(direction, light, false) : light.haze.rgb * light.haze.rgb;
     float daylight = light.skyFactors.x;
     float twilight = light.skyFactors.y;
@@ -705,7 +717,7 @@ inline float3 daylightSky(float3 direction, constant Environment &light, texture
     float3 color = skyLight(direction.y, facing, light);
     float3 sunTint = mix(float3(1.f, 0.80f, 0.54f), float3(1.f, 0.35f, 0.095f), twilight);
     float radius = light.skyFactors.w;
-    float disc = 1.f - smoothstep(0.0004f * radius, 0.00054f * radius, 1.f - abs(facing));
+    float disc = discVisible ? 1.f - smoothstep(0.0004f * radius, 0.00054f * radius, 1.f - abs(facing)) : 0.f;
     float halo = 0.003f / (1.003f - abs(facing));
     if (customTexture) {
         constexpr sampler skySampler(coord::normalized, s_address::repeat, t_address::clamp_to_edge, filter::linear);
@@ -779,23 +791,35 @@ inline float3 waterBase(half3 tint, constant Environment &light) {
     return base * (0.26837f / max(dot(base, float3(0.2126f, 0.7152f, 0.0722f)), 0.00001f));
 }
 
-constant float cloudHeight = 32.f;
+constant float cloudHeight = 56.f;
+constant float cloudOpticalDepth = 4.8f;
 constant float cloudPeriod = 1536.f;
 
 inline float cloudMass(float3 point, float clear, texture2d<half> noise, texture3d<half> volume) {
     float height = saturate(point.y / cloudHeight);
-    float coverage = noise.sample(repeatLinear, point.xz / cloudPeriod, level(0)).r;
-    float topEdge = 0.40f + 0.22f * saturate((coverage - 0.45f) * 2.5f);
-    float profile = smoothstep(0.f, 0.16f, height) * (1.f - smoothstep(topEdge, 1.f, height));
-    // Erosion only removes mass and fine detail adds at most 0.0324, so clear air needs neither volume sample.
-    float limit = coverage - 0.465f - (1.f - profile) * 0.185f + 0.13f * (1.f - clear);
-    if (profile <= 0.f || limit <= -0.0325f) return 0.f;
-    float base = limit - float(volume.sample(repeatLinear, point / 96.f, level(0)).r) * 0.165f;
-    if (base <= -0.0325f) return 0.f;
-    float detailFine = float(volume.sample(repeatLinear, point / 36.f + float3(0.17f, 0.08f, -0.13f), level(0)).g);
+    // One weather sample drives both the size of a cell and the height of its
+    // condensation level. The densest cores build up into the full layer.
+    float2 column = point.xz - point.y * float2(0.27f, 0.07f);
+    // Diagonal coordinates shorten the cells without breaking the atlas period.
+    float2 uv = float2(column.x + column.y, column.y - column.x) / cloudPeriod;
+    float3 weather = float3(noise.sample(repeatLinear, uv, level(0)).rgb);
+    float coverage = weather.x + 0.13f * (1.f - clear);
+    float core = saturate((coverage - 0.46f) * 3.3f);
+    float baseLevel = saturate(0.07f + 0.54f * (weather.y - 0.5f) - 0.04f * core);
+    float cap = saturate(0.46f + 0.54f * core + 0.6f * (weather.z - 0.5f));
+    float profile = smoothstep(baseLevel, baseLevel + 0.21f, height)
+                  * smoothstep(0.f, 0.38f, cap - height);
+    float limit = coverage - 0.426f - (1.f - profile) * 0.27f;
+    // The fine band can only add 0.36 times its amplitude. Skip empty air before each 3D sample.
+    constexpr float fineGain = 0.066f, fringe = -0.36f * fineGain;
+    if (profile <= 0.f || limit <= fringe) return 0.f;
+    float2 billow = float2(volume.sample(repeatLinear, point / 128.f, level(0)).rg);
+    float base = limit - dot(billow, float2(0.255f, 0.044f));
+    if (base <= fringe) return 0.f;
+    float detailFine = float(volume.sample(repeatLinear, point / 48.f + float3(0.17f, 0.08f, -0.13f), level(0)).g);
     float edgeMask = 1.f - smoothstep(0.05f, 0.28f, base);
-    float mass = base - (detailFine - 0.36f) * (0.09f * edgeMask);
-    return smoothstep(0.f, 0.20f, mass) * profile;
+    float mass = base - (detailFine - 0.36f) * (fineGain * edgeMask);
+    return smoothstep(0.f, 0.16f, mass) * profile;
 }
 
 inline float cloudLight(float3 point, float skylight, constant Environment &light, texture2d<half> shade) {
@@ -803,15 +827,23 @@ inline float cloudLight(float3 point, float skylight, constant Environment &ligh
     float height = light.settings.z + 0.5f * cloudHeight - point.y;
     float2 uv = (point.xz - light.clouds.xy + height * light.cloudSlope) / cloudPeriod;
     float cover = shade.sample(repeatLinear, uv, level(0)).r;
-    float optical = cover * 4.8f * light.look.sky.w / max(light.sun.y, 0.2f);
+    float optical = cover * cloudOpticalDepth * light.look.sky.w / max(light.sun.y, 0.2f);
     float fade = saturate((height + 0.5f * cloudHeight) / cloudHeight);
     fade *= 1.f - smoothstep(0.64f, 1.f, height / max(1.f, light.cloudDistance * light.sun.y));
     return 1.f - light.clouds.z * skylight * fade * (1.f - exp(-optical));
 }
 
+// Soften the silhouette of distant clouds against the sky. Keep the solar
+// and lunar discs behind the cloud, even when they are near the horizon.
+inline float cloudContrast(float distance, float cosine) {
+    float contrast = exp(-0.00087f * max(0.f, distance - 72.f));
+    return mix(contrast, 1.f, smoothstep(0.90f, 0.997f, abs(cosine)));
+}
+
 inline float3 reflectedSky(float3 point, float3 direction, constant Environment &light,
-                           texture2d<half> panorama, texture2d<half> layers) {
-    float3 background = daylightSky(direction, light, panorama);
+                           texture2d<half> panorama, texture2d<half> layers, bool glass = false) {
+    // Glass mirrors the disc directly. Water integrates it with the wave lobe.
+    float3 background = daylightSky(direction, light, panorama, glass);
     if (!(effects & Feature::cloudReflections) || !light.clouds.w || direction.y <= 0.01f || point.y >= light.settings.z + cloudHeight) return background;
     float bottom = light.settings.z - point.y;
     float reach = max(0.f, bottom) / direction.y;
@@ -819,47 +851,56 @@ inline float3 reflectedSky(float3 point, float3 direction, constant Environment 
     float2 origin = (point.xz - light.clouds.xy) / cloudPeriod;
     float2 slope = direction.xz / (direction.y * cloudPeriod);
     float transmittance = 1.f, radiance = 0.f;
-    float facing = saturate(dot(direction, light.sun.xyz));
+    float cosine = dot(direction, light.sun.xyz);
+    float facing = saturate(cosine);
     for (uint index = 0; index < 4; ++index) {
         float altitude = (float(index) + 0.5f) * 0.25f;
         float height = bottom + altitude * cloudHeight;
         float density = layers.sample(repeatLinear, origin + height * slope, level(0))[index];
-        float fade = saturate(height / 8.f + 0.5f) * (1.f - smoothstep(0.64f, 1.f, height / (direction.y * light.clouds.w)));
-        float passing = exp(-1.2f * density * light.look.sky.w * fade / direction.y);
+        float fade = saturate(height / (cloudHeight * 0.25f) + 0.5f) * (1.f - smoothstep(0.64f, 1.f, height / (direction.y * light.clouds.w)));
+        float passing = exp(-0.25f * cloudOpticalDepth * density * light.look.sky.w * fade / direction.y);
         radiance += (0.38f + 0.68f * altitude) * transmittance * (1.f - passing);
         transmittance *= passing;
     }
-    float storm = light.weather.z;
+    float storm = max(light.weather.z, 0.42f * light.weather.x);
     float3 white = mix(light.cloudWhite.rgb, float3(1.f, 0.53f, 0.3f), light.cloudWhite.w * (0.42f + 0.5f * facing));
     white = mix(white, float3(0.24f, 0.28f, 0.37f), 0.65f * storm);
     float silver = (1.f - transmittance) * powr(facing, 8.f) * (0.34f + 0.84f * transmittance) * (1.f - 0.55f * storm);
     radiance = radiance * (1.f - 0.32f * storm) + silver + (1.f - transmittance) * light.weather.w * 0.75f;
-    return background * transmittance + white * radiance;
+    return mix(background, background * transmittance + white * radiance, cloudContrast(reach, cosine));
+}
+
+// Spread the finite solar disc by the unresolved capillary band. The
+// filtered normal accounts for the rest of the wave motion.
+inline float waterVariance(float resolved, constant Environment &light) {
+    return 0.00055f + 0.00072f * light.skyFactors.w + 0.0008f * light.look.material.x
+         + 0.0039f * (1.f - resolved) * light.look.water.z;
 }
 
 // Specular lobe of the sun or moon on water, times the incident cosine.
-inline float waterLobe(float3 normal, float3 incident, float3 sun, float rough) {
-    float halfway = saturate(dot(normal, normalize(sun - incident)));
-    float divisor = halfway * halfway * (rough - 1.f) + 1.f;
-    return rough / (M_PI_F * divisor * divisor + 1.e-5f) * saturate(dot(normal, sun));
+inline float waterLobe(float3 normal, float3 incident, float3 sun, float variance) {
+    float3 sum = sun - incident;
+    float halfway = saturate(dot(normal, sum) * rsqrt(max(dot(sum, sum), 1.e-6f)));
+    float divisor = halfway * halfway * (variance - 1.f) + 1.f;
+    return variance * saturate(dot(normal, sun)) / (M_PI_F * divisor * divisor);
 }
 
-inline float3 openWater(float3 point, float3 incident, float3 base, float skylight, float2 waves, constant Environment &light,
+inline float3 openWater(float3 point, float3 incident, float3 base, float skylight, float2 waves, float visibility, constant Environment &light,
                         texture2d<half> panorama, texture2d<half> layers) {
     waves *= light.look.water.z;
     float3 normal = normalize(float3(waves.x, 1.f, waves.y));
     float3 reflection = reflectedSky(point, reflect(incident, normal), light, panorama, layers);
     float day = light.skyFactors.x;
-    float3 deep = base * base * (0.66f * mix(0.10f, 1.f, day));
+    float3 deep = base * base * (0.52f * mix(0.10f, 1.f, day));
     float fresnel = waterFresnel(dot(-incident, normal));
-    float3 waterCol = mix(deep, reflection, saturate(fresnel * 0.92f * light.look.water.w));
+    float3 waterCol = mix(deep * visibility, reflection, saturate(fresnel * 0.92f * light.look.water.w));
     if (light.haze.w) {
         float3 sun = light.sun.xyz * sign(light.sun.y);
-        float rough = powr(0.068f + 0.045f * light.look.material.x, 4.f);
-        float glint = min(waterLobe(normal, incident, sun, rough) * fresnel * 0.26f, 2.0f);
+        float rough = waterVariance(0.f, light);
+        float glint = min(waterLobe(normal, incident, sun, rough) * fresnel * 0.11f, 2.0f);
         float3 glintTint = light.sun.y < 0.f ? light.moonlight.rgb * (0.75f * light.moonlight.w)
                                              : float3(1.35f, 1.05f, 0.62f) * light.sun.w;
-        waterCol += glintTint * (glint * light.look.material.z) * smoothstep(0.15f, 0.85f, skylight);
+        waterCol += glintTint * (glint * visibility * light.look.material.z) * smoothstep(0.15f, 0.85f, skylight);
     }
     return waterCol * (skylight * skylight);
 }
@@ -975,7 +1016,7 @@ inline float softSunlight(depth2d<float> shadows, float3 point, float distance, 
     // Without any occluder around it one filtered comparison is enough.
     if (found.y == 0.f) return shadows.sample_compare(compareSun, uv, depth);
     float fade = 1.f - smoothstep(24.f, 32.f, quad_min(distance));
-    float radius = min(0.19f, 320.f * 0.014f * found.x / found.y) * softness * fade;
+    float radius = min(0.24f, 320.f * 0.018f * found.x / found.y) * softness * fade;
     float diameter = radius * size / 128.f;
     if (diameter > 0.5f) {
         float result = 0;
@@ -987,7 +1028,8 @@ inline float softSunlight(depth2d<float> shadows, float3 point, float distance, 
     }
     float2 phase = fract(uv * size - 0.5f);
     float2 weights = 1.f + 2.f * phase;
-    float scale = softness * fade / size;
+    // Shrink the contact kernel as the blocker approaches the receiver.
+    float scale = min(softness * fade, 0.22f + diameter) / size;
     float2 low = uv - (phase + (1.f - phase) / (4.f - weights)) * scale;
     float2 high = uv + (1.f - phase + phase / weights) * scale;
     float2 amount = weights * 0.25f;
@@ -1130,10 +1172,16 @@ inline float faceLevel(LocalSource source, float3 point, float3 normal, bool une
     return uneven || dot(normal, delta) > 0.f ? localLevel(gap, source.position.w) : 0.f;
 }
 
+inline float ggxDistribution(float alignment, float alpha) {
+    float divisor = alignment * alignment * (alpha * alpha - 1.f) + 1.f;
+    return alpha * alpha / max(1.e-6f, M_PI_F * divisor * divisor);
+}
+
 inline float3 directLights(float3 point, float3 normal, bool uneven, float2 pixel, constant LocalLights &lights,
                            instance_acceleration_structure scene, Table table, constant Environment &light,
                            texture3d<half, access::read> cells, bool soften, bool filter, float3 eye,
-                           primitive_acceleration_structure actors, ModelTable actorTable, bool shadowActors) {
+                           primitive_acceleration_structure actors, ModelTable actorTable, bool shadowActors,
+                           float roughness = 1.f, float metal = 0.f) {
     float3 illumination = 0;
     // Only the brightest light counts. The whole quad starts with the one that can give it the most and then skips
     // those that cannot add anything.
@@ -1149,11 +1197,22 @@ inline float3 directLights(float3 point, float3 normal, bool uneven, float2 pixe
     for (uint turn = 0; turn < lights.count; ++turn) {
         LocalSource source = lights.sources[turn == 0 ? brightest : turn <= brightest ? turn - 1 : turn];
         float level = faceLevel(source, point, normal, uneven);
-        if (level <= 0.f || quad_all(all(source.color.rgb * level <= illumination))) continue;
+        if (level <= 0.f) continue;
         float3 delta = source.position.xyz - point;
         float distance = length(delta);
         float3 direction = delta / max(distance, 0.001f);
         float2 extent = unpackSourceExtent(source.color.w);
+        // Pack the highlight into the same light level as the diffuse
+        // response. Both must share the emitter's shadow and glass tint.
+        if (roughness < 1.f && (light.surface.y & Feature::detailMaterials)) {
+            float3 h = direction + normalize(eye - point);
+            float alignment = saturate(dot(normal, h) * rsqrt(max(dot(h, h), 1.e-6f)));
+            float alpha = max(0.14f, roughness * roughness + extent.y / max(distance, 0.25f));
+            float lobe = ggxDistribution(alignment, alpha) * saturate(dot(normal, direction));
+            float highlight = saturate(lobe * mix(0.13f, 0.46f, metal)) * light.look.material.z;
+            level += (1.f - level) * saturate(1.8f * level) * min(0.55f, 0.48f * highlight);
+        }
+        if (quad_all(all(source.color.rgb * level <= illumination))) continue;
         float3 visibility = localVisibility(point, direction, distance, extent.y, pixel, scene, table, light, cells, soften, filter);
         if (shadowActors && distance > extent.x + 0.03f && any(visibility > 0.f)) {
             intersector<triangle_data> tracer;
@@ -1625,20 +1684,25 @@ struct Finish {
 
 // By material: roughness, metal, reflectance and porosity, then the share of light that shines through and the depth of the
 // relief. Every pixel looks this up, and choosing between the materials one after the other takes ten times as long.
-constant float4 finishes[16] = {
-    {0.79f, 0.f, 0.04f, 0.28f}, {0.79f, 0.f, 0.04f, 0.28f}, {0.58f, 0.f, 0.04f, 0.28f}, {0.58f, 0.f, 0.04f, 0.28f},
+constant float4 finishes[] = {
+    {0.76f, 0.f, 0.04f, 0.34f}, {0.79f, 0.f, 0.04f, 0.28f}, {0.59f, 0.f, 0.05f, 0.16f}, {0.60f, 0.f, 0.04f, 0.28f},
     {0.58f, 0.f, 0.04f, 0.28f}, {0.79f, 0.f, 0.04f, 0.28f}, {0.58f, 0.f, 0.04f, 0.28f}, {0.66f, 0.f, 0.04f, 0.36f},
     {0.28f, 1.f, 0.04f, 0.f}, {0.13f, 0.f, 0.025f, 0.f}, {0.13f, 0.f, 0.025f, 0.f}, {0.24f, 0.f, 0.085f, 0.28f},
-    {0.79f, 0.f, 0.04f, 0.85f}, {0.97f, 0.f, 0.04f, 0.97f}, {0.32f, 0.f, 0.067f, 0.04f}, {0.79f, 0.f, 0.04f, 0.28f}
+    {0.79f, 0.f, 0.04f, 0.85f}, {0.93f, 0.f, 0.032f, 0.92f}, {0.32f, 0.f, 0.067f, 0.04f}, {0.79f, 0.f, 0.04f, 0.28f},
+    {0.30f, 1.f, 0.04f, 0.f}, {0.85f, 0.f, 0.045f, 0.62f}
 };
-constant float2 depths[16] = {
+constant float2 depths[] = {
     {0.f, 0.44f}, {0.f, 0.44f}, {0.64f, 0.f}, {0.64f, 0.f}, {0.64f, 0.f}, {0.f, 0.f}, {0.64f, 0.f}, {0.f, 0.34f},
-    {0.f, 0.34f}, {0.f, 0.44f}, {0.f, 0.44f}, {0.23f, 0.34f}, {0.35f, 0.f}, {0.f, 0.22f}, {0.f, 0.44f}, {0.f, 0.44f}
+    {0.f, 0.34f}, {0.f, 0.44f}, {0.f, 0.44f}, {0.23f, 0.34f}, {0.35f, 0.f}, {0.f, 0.22f}, {0.f, 0.44f}, {0.f, 0.44f},
+    {0.f, 0.18f}, {0.f, 0.59f}
 };
+constant uint materialCount = sizeof(finishes) / sizeof(finishes[0]);
+static_assert(materialCount == sizeof(depths) / sizeof(depths[0]), "Missing relief parameters");
 
 inline Finish surfaceFinish(uint material) {
-    float4 value = finishes[min(material, 15u)];
-    return {value.x, value.y, value.z, value.w, depths[min(material, 15u)].x, 0, 1, 0, float3(0.04f)};
+    uint index = min(material, materialCount - 1u);
+    float4 value = finishes[index];
+    return {value.x, value.y, value.z, value.w, depths[index].x, 0, 1, 0, float3(0.04f)};
 }
 
 inline float3 conductorF0(uint code) {
@@ -1749,7 +1813,7 @@ inline void applyMaps(thread Finish &finish, thread float3 &normal, float2 uv, f
 inline float applyAutoSurface(thread Finish &finish, thread float3 &normal, float2 pixels, float2 uvLo, float2 uvHi,
                               float2 size, half3 along, half3 down, texture2d<half> atlas, half3 centerRgb, uint material,
                               float distance, float stretch, float strength, uint lane) {
-    half depth = half(depths[min(material, 15u)].y);
+    half depth = half(depths[min(material, materialCount - 1u)].y);
     if (depth == 0.h) return 0.5f;
     if (any(uvHi - uvLo < 4.f)) return 0.5f;
     half presence = half((1.f - smoothstep(14.f, 30.f, distance)) * (1.f - smoothstep(0.45f, 1.35f, stretch)));
@@ -1773,7 +1837,18 @@ inline half fifth(half value) {
     return square * square * value;
 }
 
-// A highlight on the side of the light, and what shines through leaves on the other one.
+// Thin foliage transmits the biome-tinted light most strongly toward the
+// viewer looking into the sun. Open sky softens self-shadow on the leaf,
+// while suppression by the rest of the canopy grows with depth.
+inline half3 leafLight(half3 tint, half cosine, half forward, half sky, half visible) {
+    half thin = saturate(0.36h - 0.83h * cosine);
+    half phase = 0.19h + 0.81h * forward * forward * forward;
+    half reach = mix(0.32h * sky * sky * sky, 1.h, visible);
+    half3 filter = tint * (0.48h + 0.52h * tint) * half3(1.14h, 0.91h, 0.58h);
+    return filter * (thin * phase * reach);
+}
+
+// Specular reflection and transmission through scattering materials.
 inline half3 surfaceLight(half3 pigment, float3 normal, float3 eye, float3 incoming, half3 lightColor, Finish finish,
                           constant Environment &light, half daylight, half visibility) {
     half incident = half(dot(normal, incoming));
@@ -1787,8 +1862,7 @@ inline half3 surfaceLight(half3 pigment, float3 normal, float3 eye, float3 incom
     float3 sum = eye + incoming, halfway = sum * rsqrt(max(dot(sum, sum), 1.e-6f));
     float alignment = saturate(dot(normal, halfway));
     float alpha = max(0.004f, finish.roughness * finish.roughness);
-    float divisor = alignment * alignment * (alpha * alpha - 1.f) + 1.f;
-    float distribution = alpha * alpha / max(1.e-6f, M_PI_F * divisor * divisor);
+    float distribution = ggxDistribution(alignment, alpha);
     half3 metalBase = mix(pigment, half3(finish.f0), half(finish.customF0));
     half3 base = mix(half3(finish.reflectance), metalBase, half(finish.metal));
     half3 fresnel = mix(base, half3(1.h), fifth(1.h - saturate(half(dot(eye, halfway)))));
@@ -1833,6 +1907,26 @@ inline float rainExposure(float3 world, half sky, constant Environment &light, t
     float height = roof.sample(texel, fract(world.xz / side), level(0)).r;
     return mix(smoothstep(0.87f, 1.f, float(sky)), step(height, ceil(world.y)),
                smoothstep(0.f, 2.f, min(edge.x, edge.y)));
+}
+
+// Distance to water touching an exposed face. The light grid follows
+// the camera; the last few blocks of the effect fade inside its core.
+inline float bankMoisture(float3 world, float3 face, texture3d<half, access::read> cells) {
+    int3 block = int3(floor(world - face * 0.01f));
+    if (face.y < 0.7f) {
+        if (abs(face.y) > 0.05f) return 0.f;
+        int3 beside = block + int3(round(face));
+        float rise = fract(world.y);
+        if (cellType(cells.read(fieldPlace(beside))) == 3u) return 1.f;
+        if (rise < 0.25f && cellType(cells.read(fieldPlace(beside - int3(0, 1, 0)))) == 3u)
+            return 1.f - smoothstep(0.f, 0.25f, rise);
+        return 0.f;
+    }
+    float2 along = fract(world.xz) - 0.5f;
+    float2 band = smoothstep(0.22f, 0.5f, abs(along));
+    if (band.x > 0.f && cellType(cells.read(fieldPlace(block + int3(int(sign(along.x)), 0, 0)))) != 3u) band.x = 0.f;
+    if (band.y > 0.f && cellType(cells.read(fieldPlace(block + int3(0, 0, int(sign(along.y)))))) != 3u) band.y = 0.f;
+    return max(band.x, band.y);
 }
 
 inline float2 surfaceWake(float3 world, float time, float distance, constant Motion &actors, half sky,
@@ -1907,6 +2001,15 @@ fragment Land opaque(Pixel input [[stage_in]], texture2d<half> atlas [[texture(0
     half4 surface = atlas.sample(surfaceSampler, snapped / size, level(detailLevel));
     if (masked && surface.a < 0.5h) discard_fragment();
     Finish finish = surfaceFinish(input.material);
+    if (input.material == 16u) {
+        // In the base atlas a single cutout contains both rail and ties.
+        // Treat dark brown grains as wood. Authored maps below take priority.
+        float wood = smoothstep(0.05f, 0.20f, float(surface.r - surface.b))
+                   * (1.f - smoothstep(0.50f, 0.76f, float(surface.r)));
+        finish.metal = 1.f - wood;
+        finish.roughness = mix(finish.roughness, finishes[7].x, wood);
+        finish.porosity = finishes[7].w * wood;
+    }
     float microHeight = 0.5f;
     if (useMaps && distance < 56.f) {
         float presence = (1.f - smoothstep(32.f, 56.f, distance)) * (1.f - smoothstep(0.8f, 2.f, sqrt(max(square.x, square.y))));
@@ -1933,19 +2036,40 @@ fragment Land opaque(Pixel input [[stage_in]], texture2d<half> atlas [[texture(0
         block *= half(finish.occlusion);
     }
     half daylight = half(light.sunlight.w);
-    float puddle = 0;
+    float moisture = 0.f, puddle = 0.f;
+    if (blockLights && (light.surface.y & Feature::wetGround) && (light.surface.z & Field::water)
+        && !masked && !light.settings.x && distance < 20.f && input.world.y < light.waterLevel + 0.25f
+        && input.material != 5u && input.material != 12u) {
+        moisture = bankMoisture(input.world, geometric, cells) * (1.f - smoothstep(14.f, 20.f, distance));
+        moisture *= saturate(0.82f + (0.5f - microHeight) * 0.55f);
+    }
     if (wetSurface && light.haze.w && !light.settings.x && light.weather.y > 0.f && distance < 50.f &&
-        geometric.y > 0.7f && input.material != 5 && input.material != 12) {
-        float wet = rainExposure(input.world, input.skylight, light, roof) * light.weather.y *
+        geometric.y > -0.1f && input.material != 5 && input.material != 12) {
+        float3 point = input.world + float3(geometric.x, 0.f, geometric.z) * 0.02f;
+        float wet = rainExposure(point, input.skylight, light, roof) * light.weather.y *
                     (1.f - smoothstep(34.f, 50.f, distance));
-        float basin = noise.sample(repeatLinear, input.world.xz * 0.024f, level(0)).r;
-        float detail = noise.sample(repeatLinear, input.world.xz * 0.095f, level(0)).r;
-        float macro = saturate((basin - 0.34f) * 2.6f);
-        float micro = saturate((detail - 0.32f) * 2.2f);
-        float crevice = (0.5f - microHeight) * 0.22f;
-        puddle = smoothstep(0.50f, 0.68f, macro * 0.62f + micro * 0.26f + crevice + wet * 0.24f - finish.porosity * 0.38f) * wet;
-        color *= half(1.f - wet * (0.18f + 0.31f * finish.porosity));
-        finish.roughness = mix(finish.roughness, 0.39f, wet * 0.54f);
+        if (geometric.y > 0.7f) {
+            float basin = noise.sample(repeatLinear, input.world.xz * 0.024f, level(0)).r;
+            float detail = noise.sample(repeatLinear, input.world.xz * 0.095f, level(0)).r;
+            float macro = saturate((basin - 0.34f) * 2.6f);
+            float micro = saturate((detail - 0.32f) * 2.2f);
+            float crevice = (0.5f - microHeight) * 0.22f;
+            float depth = macro * 0.62f + micro * 0.26f + crevice - finish.porosity * 0.36f;
+            puddle = smoothstep(0.55f, 0.72f, depth + wet * 0.30f) * wet;
+        } else {
+            // Vertical faces catch wind-driven rain but cannot hold a pool.
+            float windward = saturate(dot(geometric.xz, float2(-0.97f, -0.24f)));
+            float2 streak = input.world.xz * 0.08f + input.world.y * 0.008f;
+            float runoff = noise.sample(repeatLinear, streak, level(0)).r;
+            wet *= (0.14f + 0.54f * windward) * smoothstep(0.18f, 0.72f, runoff);
+        }
+        moisture = max(moisture, wet);
+    }
+    if (moisture > 0.f) {
+        half damp = half(1.f - moisture * (0.19f + 0.36f * finish.porosity));
+        color *= damp;
+        block *= damp;
+        finish.roughness = mix(finish.roughness, min(finish.roughness, 0.34f), moisture * 0.76f);
         finish.roughness = mix(finish.roughness, 0.067f, puddle);
         if (puddle > 0.05f && distance < 16.f && light.weather.x > 0.f) {
             float2 drops = rainSlopes(input.world.xz, view.eyeTime.w, light.weather.x * puddle);
@@ -1964,11 +2088,6 @@ fragment Land opaque(Pixel input [[stage_in]], texture2d<half> atlas [[texture(0
     if (light.haze.w) {
         bool night = moonlit(light);
         half strength = input.skylight * daylight;
-        // Without any daylight only the setting for caves is left.
-        half3 exposure = mix(half(light.look.lighting.w), 1.h, input.skylight);
-        if (faceLight) exposure = input.exposure;
-        else if (daylight > 0.h) exposure = dayExposure(half3(normal), input.material, input.skylight, input.transmission, light);
-        color *= exposure / (1.h + color * max(exposure - 1.h, 0.h));
         float visibility = 1.f;
         if (quad_any(distance < light.settings.y)) {
             // No sun gets to where there is not even light from the sky. The lowest level is stored as 8 out of 248.
@@ -1982,15 +2101,17 @@ fragment Land opaque(Pixel input [[stage_in]], texture2d<half> atlas [[texture(0
             }
             shadow *= sunMapShare(input.receiver, distance, light);
             visibility -= shadow;
-            color *= 1.h - shadowBaseDrop(light, night) * half(shadow) * (night ? input.skylight : smoothstep(0.h, 0.2h, input.skylight));
+            if (night) color *= 1.h - shadowBaseDrop(light, true) * half(shadow) * input.skylight;
         }
+        if (mountainShadows && strength > 0.h) visibility *= 1.f - float(input.mountain);
+        half beam = half(visibility);
+        if (projectClouds) beam *= input.transmission;
+        half facing = faceLight ? input.facing : diffuseShare(half3(normal), half3(light.sun.xyz), input.material);
+        bool shadedFace = input.material != 3u && !grass(input.material);
+        color = expose(color, dayExposure(half(geometric.y), facing, input.skylight, beam, shadedFace, light));
         if (night && input.skylight > 0.h) {
             half3 moon = moonExposure(half3(normal), input.material, input.skylight, half(visibility), light);
             color *= moon / (1.h + color * max(moon - 1.h, 0.h));
-        }
-        if (mountainShadows && input.mountain > 0.h && strength > 0.h) {
-            color *= 1.h - mountainTone * (input.mountain * half(visibility)) * input.skylight;
-            visibility *= 1.f - float(input.mountain);
         }
         if (lamp.w > 0.h && strength > 0.h)
             color = fillShadow(color, ambient, shadowFill(lamp, input.blocklight, 0.h, strength));
@@ -2013,7 +2134,14 @@ fragment Land opaque(Pixel input [[stage_in]], texture2d<half> atlas [[texture(0
                 }
             }
         }
-        // In the shade and on the side away from the light only leaves have something to add.
+        if (leafy(input.material) && strength > 0.h && distance < 64.f) {
+            half forward = saturate(half(dot(relative, light.sun.xyz) / max(distance, 0.001f)));
+            half3 transmitted = leafLight(pigment, angle, forward, input.skylight, half(visibility));
+            half gain = half(finish.scatter) * strength * half(1.f - smoothstep(40.f, 64.f, distance));
+            if (projectClouds) gain *= input.transmission;
+            color += transmitted * half3(light.sunlight.xyz) * gain;
+            finish.scatter = 0.f;
+        }
         bool shines = (useSurface || puddle > 0.f) && distance < 64.f
                    && (finish.scatter > 0.f || (visibility > 0.f && (night ? -angle : angle) > 0.h));
         if (shines && strength > 0.h) {
@@ -2098,16 +2226,17 @@ fragment half4 farLand(FarPixel input [[stage_in]], float3 weights [[barycentric
     half strength = skylight * half(light.sunlight.w);
     if (light.haze.w) {
         uint face = ((code.x >> 1) & 7u) | ((code.y >> 30) << 3) | (leafy(material) ? 32u : 0u);
-        half3 exposure = mix(half3(1.h), faces.day[face].rgb, strength) * mix(half(light.look.lighting.w), 1.h, skylight);
-        if (projectClouds && !moonlit(light)) exposure *= 1.h - half((~code.y >> 24) & 63u) / 189.h;
-        color *= exposure / (1.h + color * max(exposure - 1.h, 0.h));
+        half beam = projectClouds ? 1.h - half((~code.y >> 24) & 63u) / 189.h : 1.h;
+        if (mountainShadows && (code.y & 0xff0000u)) {
+            half4 cover = half4((uint4(code.y) >> uint4(16, 18, 20, 22)) & 3u) / 3.h;
+            beam *= 1.h - dot(second ? cover.zwx : cover.xyz, share);
+        }
+        half2 diffuse = faces.day[face];
+        bool shadedFace = material != 3u && !grass(material);
+        color = expose(color, dayExposure(diffuse.x, diffuse.y, skylight, beam, shadedFace, light));
         if (moonlit(light)) {
             half3 moon = mix(half3(1.h), faces.moon[face].rgb, skylight * half(light.moonlight.w));
             color *= moon / (1.h + color * max(moon - 1.h, 0.h));
-        }
-        if (mountainShadows && (code.y & 0xff0000u)) {
-            half4 cover = half4((uint4(code.y) >> uint4(16, 18, 20, 22)) & 3u) / 3.h;
-            color *= 1.h - mountainTone * (dot(second ? cover.zwx : cover.xyz, share) * skylight);
         }
     }
     if (blocklight > 0.h && material != 5) {
@@ -2140,19 +2269,21 @@ inline Surface interpolate(device const Vertex *vertices, uint primitive, float2
     return result;
 }
 
-inline float2 slope(float2 coords, float distance, float time, float2 waves, texture2d<half> water) {
+// Footprint in blocks per pixel. At grazing angles the short waves become
+// unresolved long before the swell; keep the cross-chop on a visible river.
+inline float2 slope(float2 coords, float footprint, float time, float2 waves, texture2d<half> water) {
     float2 second = (coords * 1.65f + time * float2(-0.65f, 0.95f)) / 64.f;
-    float2 value = waves * 0.42f;
-    value += (float2(water.sample(repeatLinear, second, level(0)).yz) * 2.f - 1.f) * 0.0285f;
-    float fine = 1.f - saturate((distance - 8.f) / 40.f);
+    float2 value = waves * nearSwell;
+    value += (float2(water.sample(repeatLinear, second, level(0)).yz) * 2.f - 1.f) * 0.052f;
+    float fine = 1.f - smoothstep(0.055f, 0.24f, footprint);
     if (fine > 0.01f) {
         float2 rot = float2(coords.x * 0.8f - coords.y * 0.6f, coords.x * 0.6f + coords.y * 0.8f);
         float2 ripple = (rot + time * float2(0.55f, -0.92f)) / 16.f;
         float2 s = float2(water.sample(repeatLinear, ripple, level(0)).yz) * 2.f - 1.f;
         float2 rSlope = float2(s.x * 0.8f + s.y * 0.6f, -s.x * 0.6f + s.y * 0.8f);
-        value += rSlope * (0.072f * fine);
+        value += rSlope * (0.126f * fine);
     }
-    return value * (1.f - saturate((distance - 20.f) / 90.f) * 0.72f);
+    return mix(value, waves * farSwell, smoothstep(0.18f, 0.94f, footprint));
 }
 
 inline bool covered(device const Vertex *vertices, uint primitive, float2 barycentric, device const uint *mask) {
@@ -2431,8 +2562,10 @@ constant bool needsUnlit = refractive || noted;
 constant uint rate [[function_constant(2)]];
 constant bool waterOnly [[function_constant(10)]];
 
-// Glass and water leave this alpha behind. Whatever lies below them has been drawn already.
+// Alpha at or below veil marks a composited layer. The resolve can distinguish
+// water with moving reflections from glass without another attachment.
 constant half veil = 254.h / 255.h;
+constant half rippledWater = 253.h / 255.h;
 
 // Where a bent ray ends up in the opaque image. Nothing is known outside the screen, in front of the surface or far behind the
 // end of the ray, and less and less toward the border of the screen.
@@ -2470,8 +2603,8 @@ inline half3 transmittedScene(Behind behind, half4 covered, half3 plain, half3 t
 
 constant float4 waveX = float4(4.2f, 1.3f, -5.1f, 8.1f);
 constant float4 waveZ = float4(1.6f, -5.7f, 6.8f, 3.2f);
-constant float4 slopeX = float4(0.055f, 0.013f, -0.020f, 0.023f);
-constant float4 slopeZ = float4(0.021f, -0.057f, 0.027f, 0.009f);
+constant float4 slopeX = float4(0.039f, 0.009f, -0.014f, 0.016f);
+constant float4 slopeZ = float4(0.015f, -0.040f, 0.019f, 0.006f);
 
 inline float4 ripplePhase(float2 point, float time) {
     return point.x * waveX + point.y * waveZ + time * float4(2.1f, 2.45f, -2.96f, 3.18f);
@@ -2504,7 +2637,7 @@ inline SunShift sunShift(constant Environment &light) {
 inline float sunFocus(float2 bottom, float depth, float time, float2 wake, float2 wakeX, float2 wakeZ,
                       constant Environment &light, texture2d<half> water) {
     SunShift shift = sunShift(light);
-    float2 slope = swell(bottom, time, water) * 0.42f + capillarySlope(bottom, time) + wake;
+    float2 slope = swell(bottom, time, water) * nearSwell + capillarySlope(bottom, time) + wake;
     float2 surface = bottom - depth * (shift.flat + slope.x * shift.byX + slope.y * shift.byZ);
     float4 wave = cos(ripplePhase(surface, time));
     wave += (0.88f * wave) * wave - 0.44f;
@@ -2589,9 +2722,10 @@ inline float depthCode(float depth) {
     return log2(1.f + 8191.f * depth) / 13.f;
 }
 
-inline WaterColor waterColor(half3 color, float depth, half4 note = -1.h) {
+inline WaterColor waterColor(half3 color, float depth, constant Environment &light, half4 note = -1.h) {
     WaterColor result;
-    result.color = half4(color, veil);
+    bool mirror = !submergedView && light.look.water.z > 0.f && light.look.water.w > 0.f;
+    result.color = half4(color, mirror ? rippledWater : veil);
     result.record = half4(color, half(depthCode(depth)));
     if (noted) result.note = note;
     return result;
@@ -2635,16 +2769,17 @@ inline float farBehind(float4 clip, float behind, constant View &view) {
 }
 
 // How far light travels under water to reach the surface.
-inline float waterPath(float4 clip, float distance, float behind, constant View &view, constant Environment &light) {
-    return distance * farBehind(clip, behind, view) * (2.f - light.look.water.x);
+inline float waterPath(float4 clip, float distance, float behind, constant View &view) {
+    return distance * farBehind(clip, behind, view);
 }
 
 // What the water leaves of that light, and what it adds.
 inline half3 throughWater(half3 below, half3 pigment, half path, constant Environment &light) {
-    half3 absorption = half3(float3(0.312f, 0.12f, 0.066f) * mix(float3(1.f), 1.f / biomeWaterRatio(light.waterTint), 0.55f));
-    below *= mix(half3(1), exp(-path * absorption), smoothstep(0.h, softWater ? 0.52h : 0.35h, path));
-    half scattered = smoothstep(0.h, softWater ? 0.65h : 0.45h, path) * (0.14h + 0.65h * (1.h - exp(-path * 0.168h)));
-    return mix(below, pigment * 0.66h, scattered);
+    // Clarity changes optical thickness, not the bottom position or the shoreline.
+    half3 extinction = 0.072h + half3(float3(0.266f, 0.084f, 0.049f) * mix(float3(1.f), 1.f / biomeWaterRatio(light.waterTint), 0.55f));
+    half optical = path * half(max(0.15f, 2.f - light.look.water.x)) * smoothstep(0.h, softWater ? 0.52h : 0.35h, path);
+    half3 passing = exp(-optical * extinction);
+    return mix(pigment * 0.52h, below, passing);
 }
 
 // The slope of a wave as the image of the water records it, and what that makes of its normal.
@@ -2697,7 +2832,7 @@ constant bool amongEntities = addBottom && useModels;
 
 fragment WaterColor repeatLake(Pixel input [[stage_in]], constant WaterTurns &turns [[buffer(2)]],
                                constant View &view [[buffer(0), function_constant(addBottom)]],
-                               constant Environment &light [[buffer(5), function_constant(addBottom)]],
+                               constant Environment &light [[buffer(5)]],
                                constant ModelBounds &bounds [[buffer(10), function_constant(amongEntities)]],
                                texture2d<half, access::read> record [[texture(2)]],
                                depth2d<float, access::read> opaqueDepth [[texture(3), function_constant(addBottom)]],
@@ -2776,9 +2911,9 @@ fragment WaterColor repeatLake(Pixel input [[stage_in]], constant WaterTurns &tu
         same = same && !quad_any(unknown);
     }
     if (!age || !same || !(input.material == 1 || (submergedView && input.material == 15))) discard_fragment();
-    if (!apart) return waterColor(kept.rgb, input.clip.z, note);
+    if (!apart) return waterColor(kept.rgb, input.clip.z, light, note);
 
-    float distance = length(point), path = min(waterPath(input.clip, distance, behind, view, light), 256.f);
+    float distance = length(point), path = min(waterPath(input.clip, distance, behind, view), 256.f);
     float3 incident = point / distance;
     Behind bent = {0.h, 1.h, 0.h};
     if (refractive) bent = sceneBehind(spot, bentReach(incident, recordedNormal(note.xy), path), 1.f, input.clip.z,
@@ -2791,7 +2926,7 @@ fragment WaterColor repeatLake(Pixel input [[stage_in]], constant WaterTurns &tu
         half shade = modelShade(1.f - smoothstep(36.f, 48.f, distance), spot, distance, input.skylight, input.clip.xy, light, shadows, blueNoise);
         bottom *= shadeWater(shade, input.blocklight, light);
     }
-    WaterColor result = waterColor(sqrt(kept.rgb * kept.rgb + bottom * (2.h * note.w)), input.clip.z, note);
+    WaterColor result = waterColor(sqrt(kept.rgb * kept.rgb + bottom * (2.h * note.w)), input.clip.z, light, note);
     if (turns.parted) result.record.rgb = kept.rgb;
     return result;
 }
@@ -2817,7 +2952,7 @@ constant bool onlyTinted = submergedView && !refractive && !wakes;
 inline WaterColor tintedWater(Pixel input, half3 previous, half3 lighting, constant Environment &light) {
     float3 base = waterBase(input.tint * lighting, light) * float(brightest(lighting));
     half3 through = mix(previous * previous, half3(base * base), softWater ? 0.14h : 0.18h);
-    return waterColor(sqrt(max(through, 0.h)), input.clip.z);
+    return waterColor(sqrt(max(through, 0.h)), input.clip.z, light);
 }
 
 // That costs less than repeating the last image, but only without the rest of the full shader.
@@ -2837,6 +2972,7 @@ fragment WaterColor lake(Pixel input [[stage_in]], half4 previous [[color(0)]], 
                     texture2d<half> cloudLayers [[texture(7)]],
                     texture2d<half> cloudShade [[texture(8), function_constant(projectClouds)]],
                     texture2d<float> roof [[texture(13), function_constant(wakes)]],
+                    texture3d<half, access::read> cells [[texture(12), function_constant(wakes)]],
                     texture2d<half> unlit [[texture(14), function_constant(needsUnlit)]],
                     texture2d<half> albedo [[texture(10), function_constant(tintedOptics)]],
                     texture2d<half, access::read> blueNoise [[texture(17)]],
@@ -2868,7 +3004,7 @@ fragment WaterColor lake(Pixel input [[stage_in]], half4 previous [[color(0)]], 
             background = transmittedScene(sceneBehind(point, direction, 0.18f, input.clip.z, view, unlit, albedo, opaqueDepth, !submergedView),
                                           previous, unlit.read(here).rgb, tintedOptics ? albedo.read(here).rgb + 0.01h : 1.h);
             float fresnel = waterFresnel(dot(-incident, normal));
-            half3 sky = half3(sqrt(reflectedSky(input.world, reflect(incident, normal), light, panorama, cloudLayers)));
+            half3 sky = half3(sqrt(reflectedSky(input.world, reflect(incident, normal), light, panorama, cloudLayers, true)));
             background = mix(background, sky * input.skylight, half(fresnel * 0.68f));
         }
         return besideWater(half4(mix(background, layer.rgb * input.tint * lighting, layer.a), veil), kept, noted ? keptNote : 0.h);
@@ -2892,24 +3028,42 @@ fragment WaterColor lake(Pixel input [[stage_in]], half4 previous [[color(0)]], 
     float haze = (!atmospheric && surface) ? airHaze(distance, light.settings.w, light) * surfaceWeight : 0.f;
     float3 distant = 0.f;
     float cloudSun = projectClouds ? cloudLight(input.world, float(input.skylight), light, cloudShade) : 1.f;
-    if (fade > 0.f) distant = openWater(input.world, incident, base, float(input.skylight), waves * 0.11f, light, panorama, cloudLayers) * cloudSun;
+    if (fade > 0.f) distant = openWater(input.world, incident, base, float(input.skylight), waves * farSwell,
+                                       cloudSun, light, panorama, cloudLayers);
     if (quad_all(fade >= 1.f)) {
         float3 waterOut = horizontalSurface ? applyAerial(distant, input.world - view.eyeTime.xyz, distance, 0.f,
                                                           light.haze.rgb * light.haze.rgb, light)
                                             : mix(distant, light.haze.rgb * light.haze.rgb, haze);
-        return waterColor(half3(sqrt(max(waterOut, 0.f))), input.clip.z);
+        return waterColor(half3(sqrt(max(waterOut, 0.f))), input.clip.z, light);
     }
     base *= float(brightest(lighting));
     float detail = smoothstep(0.f, 0.3f, dot(-incident, normal));
-    float2 micro = slope(input.world.xz, distance, view.eyeTime.w, waves, water);
-    float2 change = (waves * 0.11f + (micro - waves * 0.11f) * detail * light.look.material.y) * light.look.water.z;
-    if (refractive && abs(upness) > 0.6f && distance < 28.f) {
-        float weight = smoothstep(0.38f, 0.93f, dot(-incident, normal)) * (1.f - smoothstep(14.f, 28.f, distance));
+    float2 span = fwidth(input.world.xz);
+    float footprint = max(span.x, span.y);
+    float2 micro = slope(input.world.xz, footprint, view.eyeTime.w, waves, water);
+    float2 change = mix(waves * farSwell, micro, (0.28f + 0.72f * detail) * light.look.material.y) * light.look.water.z;
+    float ripples = 1.f - smoothstep(0.08f, 0.32f, footprint);
+    if (refractive && abs(upness) > 0.6f && ripples > 0.f) {
+        float weight = smoothstep(0.035f, 0.56f, dot(-incident, normal)) * ripples;
         change += capillarySlope(input.world.xz, view.eyeTime.w) * (weight * light.look.water.z);
     }
     if (wakes && distance < 32.f && abs(upness) > 0.6f)
         change += surfaceWake(input.world, view.eyeTime.w, distance, motion, input.skylight, light, roof)
                 * detail * light.look.water.z;
+    if (wakes && horizontalSurface && distance < 14.f && (light.surface.z & Field::water)) {
+        // A swell bends around a post or a stem in a flooded cell.
+        float3 p = input.world - float3(0, 0.02f, 0);
+        float2 offset = fract(p.xz) - 0.5f;
+        float radial = length(offset);
+        if (radial < 0.5f) {
+            half4 cell = cells.read(fieldPlace(int3(floor(p))));
+            if (cellType(cell) == 3u && cell.r > 0.h) {
+                float pulse = sin(28.f * radial - view.eyeTime.w * 5.f);
+                float envelope = (1.f - smoothstep(0.12f, 0.5f, radial)) * (1.f - smoothstep(8.f, 14.f, distance));
+                change += offset * (pulse * envelope * 0.12f * detail * light.look.water.z);
+            }
+        }
+    }
     float slopeMask = (softWater && !submergedView && geomNormal.y >= -0.05f)
         ? smoothstep(0.985f, 0.35f, min(geomNormal.y, upness)) : 0.f;
     float cascadeCrest = 0.f;
@@ -2941,7 +3095,7 @@ fragment WaterColor lake(Pixel input [[stage_in]], half4 previous [[color(0)]], 
     if (slopeMask > 0.001f) weight *= mix(1.f, 0.72f, slopeMask);
     float3 direction = reflect(incident, normal);
     half4 reflection = 0;
-    bool trace = useRays && normal.y > 0.f && weight >= 0.08f;
+    bool trace = useRays && normal.y > 0.f && weight >= waterTraceThreshold;
     bool interior = refractive && submergedView && normal.y < -0.1f;
     if (interior) {
         float cosine = saturate(dot(-incident, normal));
@@ -2983,7 +3137,7 @@ fragment WaterColor lake(Pixel input [[stage_in]], half4 previous [[color(0)]], 
     Behind bent = {0.h, 1.h, 0.h};
     float path = 0.f, edgeSoft = 1.f;
     if (!submergedView) {
-        float thickness = waterPath(input.clip, distance, behind, view, light);
+        float thickness = waterPath(input.clip, distance, behind, view);
         path = min(thickness, 256.f);
         half pathLength = half(path);
         float verticalDepth = thickness * max(0.25f, -incident.y);
@@ -3023,7 +3177,9 @@ fragment WaterColor lake(Pixel input [[stage_in]], half4 previous [[color(0)]], 
                     float2 hitXZ = input.world.xz + refracted.xz * reach;
                     float3 focus = dispersedFocus(hitXZ, input.world.y, depth, view.eyeTime.w, distance, input.skylight,
                                                   float4(10.f, 18.f, 0.55f, 0.016f), light, water, motion, roof, lane);
-                    transmitted *= 1.h + half3(0.46f * focus * (fade * causticVis * light.sunlight.w * exp(-depth * 0.30f))) * input.skylight;
+                    float caustic = fade * causticVis * light.sunlight.w * exp(-depth * 0.34f)
+                                   * smoothstep(0.04f, 0.38f, depth) * smoothstep(0.02f, 0.45f, light.sun.y);
+                    transmitted *= 1.h + half3(0.78f * focus * caustic) * input.skylight;
                 }
             }
         } else if (!refractive) {
@@ -3078,18 +3234,25 @@ fragment WaterColor lake(Pixel input [[stage_in]], half4 previous [[color(0)]], 
         }
     }
     float reflectMix = saturate(weight * 0.92f * light.look.water.w) * mix(1.f, edgeSoft, 0.94f);
-    half3 color = mix(transmitted, reflected * reflected, half(reflectMix));
+    // A cloud between the water and the sun does not shade a reflection
+    // coming from a different part of the sky.
+    half3 color = mix(transmitted * half(cloudSun), reflected * reflected, half(reflectMix));
     if (light.haze.w && normal.y > -0.01f) {
         float3 sun = light.sun.xyz * sign(light.sun.y);
-        float baseRough = powr(0.035f + 0.04f * light.look.material.x, 4.f);
+        float baseRough = waterVariance(ripples, light);
         float roughness = slopeMask > 0.001f ? mix(baseRough, 0.055f, slopeMask) : baseRough;
-        float glint = min(waterLobe(normal, incident, sun, roughness) * weight * 0.35f * edgeSoft, 3.5f);
+        float glint = min(waterLobe(normal, incident, sun, roughness) * weight * 0.11f * edgeSoft, 2.0f);
+        if (glint > 0.001f && distance < light.settings.y && castsLight(light)) {
+            float3 receiver = (light.light * float4(input.world - view.eyeTime.xyz, 1.f)).xyz;
+            float visible = shadows.sample_compare(compareSun, receiver.xy * float2(0.5f, -0.5f) + 0.5f, receiver.z + 0.0005f);
+            glint *= mix(1.f, visible, sunMapShare(receiver, distance, light));
+        }
         half3 glintTint = light.sun.y < 0.f ? half3(light.moonlight.rgb) * half(0.85f * light.moonlight.w)
                                             : half3(1.4h, 1.1h, 0.65h) * half(light.sun.w);
-        color += glintTint * half(glint * light.look.material.z)
+        color += glintTint * half(glint * cloudSun * light.look.material.z)
                * smoothstep(0.15h, 0.85h, input.skylight) * (1.h - shade);
     }
-    float3 blendedWater = mix(float3(color) * cloudSun, distant, fade);
+    float3 blendedWater = mix(float3(color), distant, fade);
     if (surface) {
         float3 aerialWater = applyAerial(blendedWater, input.world - view.eyeTime.xyz, distance, 0.f,
                                          light.haze.rgb * light.haze.rgb, light);
@@ -3099,14 +3262,14 @@ fragment WaterColor lake(Pixel input [[stage_in]], half4 previous [[color(0)]], 
     }
     color = half3(blendedWater);
     color = max(color, 0.h);
-    if (!noted || !turns.parted || note.x < -0.99h) return waterColor(sqrt(color), input.clip.z);
+    if (!noted || !turns.parted || note.x < -0.99h) return waterColor(sqrt(color), input.clip.z, light);
     note.z = recordRays(previous.rgb, plain, tint);
     half3 bottom = seenBelow(plain, tint, bent, half(bentShare(distance, incident, path)), note.z, pigment, half(path), light);
     half share = dot(below, brightness) * half((1.f - reflectMix) * cloudSun * (1.f - fade)) / (dot(bottom, brightness) + 0.001h);
     bottom *= clear;
     half3 most = color / (bottom + 0.001h);
     note.w = min(0.5h * min(share, min(most.r, min(most.g, most.b))), 1.h);
-    WaterColor result = waterColor(sqrt(color), input.clip.z, note);
+    WaterColor result = waterColor(sqrt(color), input.clip.z, light, note);
     result.record.rgb = sqrt(max(color - bottom * (2.h * note.w), 0.h));
     return result;
 }

@@ -155,7 +155,11 @@ kernel void skyAerial(constant float4 &parameters [[buffer(0)]], constant float4
     float reachKm = coords.z * coords.z * 2.048f;
     float radius = groundRadius + parameters.z;
     float2 phase = airPhase(alignment, 0.74f);
-    phase.y *= mix(0.45f, 1.f, smoothstep(-0.6f, 0.08f, cosine));
+    // Keep the shorter sight lines out of the forward-scattering veil.
+    float sunlight = smoothstep(-0.08f, 0.16f, parameters.w) * (1.f - parameters.y);
+    float forward = smoothstep(0.40f, 1.f, alignment);
+    phase.y *= mix(0.45f, 1.f, smoothstep(-0.6f, 0.08f, cosine))
+             * mix(1.f, 0.74f + 0.45f * forward, sunlight);
     float3 passing = 1.f, radiance = 0.f;
     float start = 0.f;
     float baseAltBlocks = max(0.f, parameters.z * 1000.f);
@@ -165,7 +169,11 @@ kernel void skyAerial(constant float4 &parameters [[buffer(0)]], constant float4
         float distance = 0.5f * (start + end);
         float current = max(groundRadius + 0.001f, radiusAt(radius, cosine, distance));
         float rayAltBlocks = max(0.f, baseAltBlocks + distance * cosine * 1000.f);
-        float scenicDensity = 20.f * exp(-rayAltBlocks / 220.f) + 5.f;
+        // Aerosols settle near the ground. Let clear foreground colors
+        // give way to a cooler, denser layer over multiple ridgelines.
+        float basin = exp(-rayAltBlocks / 82.f);
+        float scenicDensity = 6.f + 12.f * exp(-rayAltBlocks / 260.f) + basin * (6.f + 7.f * biome.x);
+        scenicDensity *= mix(0.62f, 1.32f, smoothstep(0.f, 0.43f, distance));
         float solar = (radius * parameters.w + distance * alignment) / current;
         AirSample air = airAt(current - groundRadius, parameters.xy, biome);
         float3 span = exp(-air.extinction * ((end - start) * scenicDensity));
@@ -174,6 +182,7 @@ kernel void skyAerial(constant float4 &parameters [[buffer(0)]], constant float4
         start = end;
     }
     float3 color = radiance * float3(1.02f, 1.12f, 1.28f);
+    color *= mix(float3(1.f), float3(0.88f, 0.98f, 1.08f), sunlight * (1.f - forward));
     color /= 1.f + 1.12f * max(0.f, color - 0.22f);
     float transmittance = clamp(dot(passing, float3(0.2126f, 0.7152f, 0.0722f)), 0.12f, 1.f);
     aerial.write(half4(half3(color), half(transmittance)), voxel);

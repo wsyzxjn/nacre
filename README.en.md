@@ -14,28 +14,32 @@ Nacre connects to RenderPearl through a native Metal 4 backend and uses Sodium f
 
 ## Previews
 
+The Original style follows natural daylight. Shadows pick up the cool color of the sky, backlit leaves glow softly, and you can see the riverbed in the shallows. Cinematic adds a little more contrast between warm sunlight and cool shade, with slightly stronger light shafts and less bloom.
+
 | ![Daytime river valley and distant terrain](docs/assets/preview-day.webp) | ![Sunset water reflections and distant mountains](docs/assets/preview-sunset.webp) |
 | :---: | :---: |
 | **Extreme** · River valley, distant terrain & layered clouds | **Extreme** · Water reflections & atmospheric scattering |
 | ![Pier lighting and block light shadows](docs/assets/preview-night-shadows.webp) | ![Nether lava and heat haze](docs/assets/preview-nether.webp) |
 | **Path traced** · Pier lighting & block light shadows | **Extreme** · Nether lava & rising heat haze |
 
-On a Mac with the preview assets installed, run `./tools/preview/record` to reshoot the film and update the benchmark results. See the [recording guide (Chinese)](tools/preview/README.md).
+On a Mac with the preview assets installed, run `./tools/preview/record` to reshoot the film and update the benchmark results. Add `--before <previous.jar>` to export a 12-second comparison with a previous build.
+
+For a separate 32-second comparison of daylight, weather, moving lights in the mine and water, use `--lighting-only <previous.jar>`. Use `--water-only <previous.jar>` to record ripples and reflections at 2× magnification. See the [recording guide (Chinese)](tools/preview/README.md).
 
 ## Apple M4 performance
 
-Nacre `0.1.0-beta.1+mc26.4` averaged **223 FPS** across three scenes at native **2560 × 1440** in fullscreen on a Mac mini (Apple M4, 10-core GPU, 16 GB unified memory, macOS 27.4).
+Nacre `0.1.0-beta.1+mc26.4` averaged **199.0 FPS** across three scenes at native **2560 × 1440** in fullscreen on a Mac mini (Apple M4, 10-core GPU, 16 GB unified memory, macOS 27.4).
 
 The test instance included Sodium, Lithium, C2ME and other optimization mods. We used **Extreme** quality and [Cinematic style with 21 advanced effects](tools/preview/cinematic.json), a 16-chunk render distance, a 10-chunk simulation distance and a 58° field of view. Distant terrain, VSync, upscaling and frame generation were off.
 
 | Singleplayer scene | Average FPS | 1% low FPS |
 | --- | ---: | ---: |
-| Sunset on the lake | 153 | 83 |
-| Daylight river | 220 | 126 |
-| Cherry grove | 295 | 140 |
-| **Overall** | **223** | **91** |
+| Sunset on the lake | 135.7 | 76.0 |
+| Daylight river | 194.9 | 108.8 |
+| Cherry grove | 266.3 | 119.5 |
+| **Overall** | **199.0** | **82.6** |
 
-RenderBench recorded 10,707 frames over four runs of the [same camera paths](tools/preview/views.json). Each scene had a 4-second warmup and about 4 seconds of measurement per run. The 1% low is calculated from the mean frame time of the slowest 1% of frames. Rendered FPS can exceed the display’s 120 Hz refresh rate.
+RenderBench recorded 9,556 frames over four runs of [these three camera paths](tools/preview/views.json). Each scene had a 4-second warmup and about 4 seconds of measurement per run. The table covers these three paths on build `b57844e2711f` (SHA-256 prefix). Each preview shows independent measurements taken when it was recorded. The 1% low uses the mean frame time of the slowest 1% of frames. Rendered FPS can exceed the display’s 120 Hz refresh rate.
 
 ## Comparison with Iris Shaders
 

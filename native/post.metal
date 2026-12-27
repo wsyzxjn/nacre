@@ -635,11 +635,17 @@ fragment LightSamples traceLight(ScreenPosition input [[stage_in]], constant Vie
     }
     if (dot(normal, point) > 0.f) normal = -normal;
     float3 origin = view.eyeTime.xyz + point + normal * 0.008f;
+    float roughness = 0.8f, metal = 0.f;
+    if (terrain && distance < 40.f) {
+        uint tag = uint(round(albedo.sample(texel, uv, level(0)).w * 255.h));
+        roughness = float(tag & 63u) / 63.f;
+        metal = float((tag >> 6) & 1u);
+    }
     float3 direct = 0, indirect = 0;
     float extra = 0;
     if (dynamicLight && distance < light.localRange)
         direct = directLights(origin, normal, terrain, input.position.xy, lights, scene, table, light, cells, softShadows, blockLights,
-                              view.eyeTime.xyz, models, modelTable, useModels && localShadows);
+                              view.eyeTime.xyz, models, modelTable, useModels && localShadows, terrain ? roughness : 1.f, metal);
     bool dayDir = light.sun.y > 0.015f && light.sunlight.w > 0.01f;
     bool moonDir = light.sun.y < -0.015f && light.moonlight.w > 0.01f;
     if ((useModels || (effects & (Feature::rayShadows | Feature::indirectLight))) && distance < (useModels ? 48.f : 24.f) &&
@@ -675,12 +681,6 @@ fragment LightSamples traceLight(ScreenPosition input [[stage_in]], constant Vie
         }
     }
     LightSamples output = {};
-    float roughness = 0.8f, metal = 0.f;
-    if (terrain && distance < 40.f) {
-        uint tag = uint(round(albedo.sample(texel, uv, level(0)).w * 255.h));
-        roughness = float(tag & 63u) / 63.f;
-        metal = float((tag >> 6) & 1u);
-    }
     if (multiBounce && distance < 24.f) {
         float strength = (1.f - smoothstep(16.f, 24.f, distance)) * 0.28f;
         float3 sumColor = 0.f;
@@ -1436,6 +1436,12 @@ kernel void integrateFog(depth2d<float> shadows [[texture(0)]], depth2d<float> m
     float3 incoming = (moonActive ? light.moonlight.rgb * (light.moonlight.w * 0.22f)
                                   : light.sunlight.rgb * light.sunlight.w) * phase * light.look.effects.y;
     float3 base = light.haze.rgb * light.haze.rgb * (wet ? 0.2f : 0.46f);
+    // Air perspective already accounts for the daytime sky. Resolve only the
+    // extra ground mist here, keeping the denser bank at dusk and in rain.
+    float clearDay = light.skyFactors.x * light.sun.w;
+    float mist = mix(0.00036f, 0.00008f, clearDay);
+    float groundMist = (0.68f + 0.56f * light.climate.y)
+                     * (mix(0.00155f, 0.00060f, clearDay) + 0.0036f * light.skyFactors.y);
     float3 sum = 0;
     float transmittance = 1.f;
     float length = 0;
@@ -1456,12 +1462,12 @@ kernel void integrateFog(depth2d<float> shadows [[texture(0)]], depth2d<float> m
         if (wet) {
             density = 0.013f * exp(-distance * 0.045f);
         } else if (light.haze.w) {
-            float valley = exp(-max(0.f, world.y - 63.f) * 0.048f);
+            float valley = exp(-max(0.f, world.y - 63.f) * 0.078f);
             half2 turb = noise.sample(repeatLinear, (world - float3(light.clouds.x, 0, light.clouds.y)) / 64.f, level(0)).rg;
             float turbulence = float(turb.r) * 0.74f + float(turb.g) * 0.26f;
-            float rain = light.weather.x;
-            density = (0.00042f + 0.002f * rain + valley * (0.0016f + 0.0031f * light.skyFactors.y))
-                    * (0.58f + 0.84f * turbulence) * light.look.sky.y;
+            float bank = smoothstep(0.23f, 0.78f, turbulence);
+            density = (mist + 0.0018f * light.weather.x + valley * groundMist * (0.36f + 1.42f * bank))
+                    * mix(0.54f, 1.f, smoothstep(0.f, 32.f, distance)) * light.look.sky.y;
         } else if (light.climate.x > 0.5f) {
             float abyss = exp(-max(0.f, world.y - 40.f) * 0.065f);
             half2 turb = noise.sample(repeatLinear,
@@ -1625,7 +1631,8 @@ fragment half4 volumetricClouds(ScreenPosition input [[stage_in]], constant Reso
                                 texture2d<half> noise [[texture(2)]], texture3d<half> volume [[texture(5)]],
                                 texture2d<half> cloudPrev [[texture(6)]],
                                 texture2d<half> transmission [[texture(8), function_constant(atmospheric)]],
-                                texture2d<half, access::read> blueNoise [[texture(9)]]) {
+                                texture2d<half, access::read> blueNoise [[texture(9)]],
+                                uint lane [[thread_index_in_quadgroup]]) {
     if (uniforms.cloud.y == 0.f) return half4(0.h, 0.h, 0.h, 1.h);
     float4 farPoint = uniforms.inverse * float4(input.uv * float2(2, -2) + float2(-1, 1), 0, 1);
     float3 direction = normalize(farPoint.xyz * uniforms.inverse[2].w - uniforms.inverse[2].xyz * farPoint.w);
@@ -1671,13 +1678,18 @@ fragment half4 volumetricClouds(ScreenPosition input [[stage_in]], constant Reso
     uint2 bnCoord = (uint2(input.position.xy) + (frame >> 3u) * uint2(37u, 73u)) & 127u;
     float4 bn = float4(blueNoise.read(bnCoord));
     float stride = span.y / float(steps);
+    // On long, nearly horizontal rays the spacing can exceed a whole puff.
+    // Stagger four neighboring rays through the same interval. Reprojected
+    // neighbors may have returned above, so only share complete quads.
+    bool share = quad_sum(1u) == 4u && quad_max(stride) > 5.f;
+    if (share) bn.x = fract(quad_broadcast(bn.x, 0) + 0.25f * float(lane));
     float3 origin = float3(uniforms.wind.x, -uniforms.cloud.x, uniforms.wind.y);
     float cosSun = clamp(dot(direction, uniforms.solar.xyz), -1.f, 1.f);
     float facing = saturate(cosSun);
     bool nightCloud = uniforms.solar.y < -0.02f;
     float3 lightDir = nightCloud ? -uniforms.solar.xyz : uniforms.solar.xyz;
     float3 marchDir = normalize(float3(lightDir.x, max(lightDir.y, 0.08f), lightDir.z));
-    float storm = stormClouds ? uniforms.weather.z : 0.f;
+    float storm = stormClouds ? max(uniforms.weather.z, 0.42f * uniforms.weather.x) : 0.f;
     float flash = stormClouds ? uniforms.weather.w : 0.f;
     float3 sunTint = mix(uniforms.white.rgb, float3(1.f, 0.54f, 0.28f), uniforms.white.w * (0.48f + 0.48f * facing));
     float duskMix = saturate(uniforms.white.w * 0.85f + 0.24f * (1.f - saturate(uniforms.solar.y * 2.5f)));
@@ -1689,7 +1701,7 @@ fragment half4 volumetricClouds(ScreenPosition input [[stage_in]], constant Reso
     float3 ambTop = mix(uniforms.white.rgb * float3(0.76f, 0.87f, 1.05f),
                         mix(uniforms.white.rgb * float3(0.56f, 0.52f, 0.74f), sunTint * 0.86f, 0.45f + 0.4f * facing),
                         uniforms.white.w * 0.78f);
-    float3 ambBot = mix(uniforms.white.rgb * float3(0.46f, 0.56f, 0.74f),
+    float3 ambBot = mix(uniforms.white.rgb * float3(0.36f, 0.53f, 0.90f),
                         mix(uniforms.white.rgb * float3(0.30f, 0.28f, 0.44f), sunTint * 0.52f, 0.32f + 0.35f * facing),
                         uniforms.white.w * 0.82f);
     sunTint = mix(sunTint, float3(0.26f, 0.31f, 0.41f), 0.70f * storm);
@@ -1700,7 +1712,7 @@ fragment half4 volumetricClouds(ScreenPosition input [[stage_in]], constant Reso
     half p1 = min(mix(hgPhaseNorm(cSun, -0.14h), hgPhaseNorm(cSun, 0.37h), 0.70h), 2.4h);
     half p2 = min(mix(hgPhaseNorm(cSun, -0.07h), hgPhaseNorm(cSun, 0.18h), 0.70h), 1.8h);
     half silverLobe = min(hgPhaseNorm(cSun, 0.90h), 6.0h) * half(1.f - 0.58f * storm);
-    float sigmaScale = (0.090f * uniforms.cloud.z) * (1.f + 0.62f * storm);
+    float sigmaScale = (cloudOpticalDepth / cloudHeight) * uniforms.cloud.z * (1.f + 0.62f * storm);
     float3 accum = 0.f;
     float transmittance = 1.f;
     float weightedDist = 0.f, weightSum = 0.f;
@@ -1713,36 +1725,36 @@ fragment half4 volumetricClouds(ScreenPosition input [[stage_in]], constant Reso
         if (mass > 0.002f) {
             float sunDens = 0.f;
             if (stormClouds || quality >= 2) {
-                constexpr float lightSteps[4] = {2.0f, 5.5f, 11.5f, 20.5f};
-                constexpr float lightWeights[4] = {2.8f, 4.8f, 7.2f, 10.5f};
+                constexpr float lightSteps[4] = {0.0625f, 0.17f, 0.36f, 0.64f};
+                constexpr float lightWeights[4] = {0.09f, 0.15f, 0.225f, 0.33f};
                 float lj = 0.85f + 0.30f * bn.y;
                 for (uint ls = 0u; ls < 4u; ++ls) {
-                    float3 lp = point + marchDir * (lightSteps[ls] * lj);
+                    float3 lp = point + marchDir * (cloudHeight * lightSteps[ls] * lj);
                     if (lp.y < 0.f || lp.y > cloudHeight) break;
-                    sunDens += cloudMass(lp, uniforms.cloud.w, noise, volume) * lightWeights[ls];
+                    sunDens += cloudMass(lp, uniforms.cloud.w, noise, volume) * (cloudHeight * lightWeights[ls]);
                 }
             } else {
-                float3 lp = point + marchDir * 8.f;
+                float3 lp = point + marchDir * (cloudHeight * 0.25f);
                 if (lp.y >= 0.f && lp.y <= cloudHeight)
-                    sunDens = cloudMass(lp, uniforms.cloud.w, noise, volume) * 14.f;
+                    sunDens = cloudMass(lp, uniforms.cloud.w, noise, volume) * (cloudHeight * 0.44f);
             }
             float sunTau = sunDens * sigmaScale * (1.42f + 0.72f * storm);
             float hFrac = saturate(point.y / cloudHeight);
-            float upMass = (point.y + 7.f <= cloudHeight)
-                ? cloudMass(point + float3(0.f, 7.f, 0.f), uniforms.cloud.w, noise, volume) : 0.f;
-            float skyVis = exp(-upMass * 1.40f) * (0.44f + 0.56f * hFrac);
+            float upMass = hFrac < 0.8f
+                ? cloudMass(point + float3(0.f, cloudHeight * 0.2f, 0.f), uniforms.cloud.w, noise, volume) : 0.f;
+            float skyVis = (0.17f + 0.83f * exp(-upMass * 1.48f)) * (0.54f + 0.46f * hFrac);
             half tau0 = half(sunTau);
             half b0 = exp(-tau0);
             half b1 = exp(-tau0 * 0.36h);
             half b2 = exp(-tau0 * 0.14h);
             half localTau = half(mass * stride * sigmaScale * 1.4f);
             half powder = mix(1.h - 0.55h * exp(-localTau * 2.2h), 1.h, half(facing * 0.78f));
-            half directScatter = b0 * powder * (0.36h + 0.64h * p0)
-                               + 0.44h * b1 * (0.40h + 0.60h * p1)
-                               + 0.20h * b2 * (0.46h + 0.54h * p2)
+            half directScatter = b0 * powder * (0.32h + 0.68h * p0)
+                               + 0.34h * b1 * (0.40h + 0.60h * p1)
+                               + 0.14h * b2 * (0.46h + 0.54h * p2)
                                + b0 * exp(-tau0 * 0.35h) * silverLobe * 0.14h;
-            float sunEnergy = float(directScatter) * (nightCloud ? 0.16f : (0.76f + 0.22f * (1.f - storm)));
-            float3 ambientColor = mix(ambBot, ambTop, hFrac) * skyVis * (0.46f + 0.14f * (1.f - storm));
+            float sunEnergy = float(directScatter) * (nightCloud ? 0.16f : (0.68f + 0.18f * (1.f - storm)));
+            float3 ambientColor = mix(ambBot, ambTop, hFrac) * skyVis * (0.36f + 0.10f * (1.f - storm));
             float3 sampleLight = sunTint * sunEnergy + ambientColor + float3(flash * 0.78f);
             float sigma = mass * sigmaScale;
             float stepTrans = exp(-sigma * stride);
@@ -1757,13 +1769,20 @@ fragment half4 volumetricClouds(ScreenPosition input [[stage_in]], constant Reso
             }
         }
     }
-    half4 result = half4(half3(min(accum, float3(3.2f))), half(transmittance));
+    // Distant cumulus sees more intervening air. Fade premultiplied light
+    // and opacity together toward the very same sky used by the resolve.
+    float repDist = weightSum > 0.005f ? (weightedDist / weightSum) : (span.x + 0.5f * span.y);
+    float contrast = cloudContrast(repDist, cosSun);
+    half4 result = half4(half3(min(accum, float3(3.2f)) * contrast), half(1.f - contrast * (1.f - transmittance)));
+    if (share) {
+        half blend = half(smoothstep(5.f, 15.f, stride));
+        result = mix(result, 0.25h * quad_sum(result), blend);
+    }
     if (stormClouds && transmittance > 0.f) {
         half4 upper = cirrus(direction, uniforms, noise, transmission);
         result = half4(result.rgb + result.a * upper.a * upper.rgb, result.a * (1.h - upper.a));
     }
     if (reuse) {
-        float repDist = weightSum > 0.005f ? (weightedDist / weightSum) : (span.x + 0.5f * span.y);
         float2 prevUV = priorCloud(direction * repDist, uniforms);
         if (prevUV.x >= 0.f) {
             float motion = length((prevUV - input.uv) / (uniforms.size.xy * 2.f));
@@ -1797,11 +1816,12 @@ inline half3 throughClouds(half3 scene, float2 uv, float3 direction, float dista
 inline half3 rainCurtain(half3 scene, float3 direction, float distance, constant Resolve &uniforms, texture2d<half> noise) {
     if (direction.y >= 0.36f || distance <= 56.f) return scene;
     float curtainReach = min(distance, 300.f);
-    float2 stormPos = uniforms.wind + direction.xz * curtainReach;
+    float2 stormPos = uniforms.wind + direction.xz * curtainReach
+                    + float2(0.12f, 0.03f) * (direction.y * curtainReach);
     float core = noise.sample(repeatLinear, stormPos / cloudPeriod, level(0)).r;
     float azimuth = atan2(direction.x, direction.z) / (2.f * M_PI_F);
     float streak = noise.sample(repeatLinear, float2(azimuth * 22.f, direction.y * 1.8f + uniforms.eyeTime.w * 0.045f), level(0)).r;
-    float rain = smoothstep(0.44f, 0.72f, core + 0.12f * uniforms.weather.z) * (0.72f + 0.28f * streak);
+    float rain = smoothstep(0.34f, 0.70f, core + 0.12f * uniforms.weather.z) * (0.56f + 0.44f * streak);
     rain *= smoothstep(56.f, 260.f, distance) * uniforms.weather.x * (1.f - smoothstep(0.12f, 0.36f, direction.y));
     float3 curtainCol = uniforms.white.rgb * mix(float3(0.34f, 0.38f, 0.47f), float3(0.22f, 0.26f, 0.34f), uniforms.weather.z);
     return mix(scene, half3(curtainCol), half(saturate(rain * 0.68f)));
@@ -1838,6 +1858,13 @@ fragment half4 bloomPrefilter(ScreenPosition input [[stage_in]], constant Resolv
         light *= light;
         bool isSky = depth.sample(texel, uv) <= 0.f;
         light = glare(isSky && uniforms.size.w == 0.f ? brightSky(light) : light, isSky);
+        if (isSky && uniforms.sun.w > 0.f) {
+            // Only a bright, unobstructed part of the solar disc feeds
+            // the existing bloom pyramid. No flare through a canopy.
+            float2 offset = (uv - uniforms.sun.xy) * float2(uniforms.size.y / uniforms.size.x, 1.f);
+            half solar = half(uniforms.sun.w * saturate(1.f - dot(offset, offset) * 135.f));
+            light *= 1.h + solar * smoothstep(0.42h, 1.6h, brightest(light)) * half3(0.48h, 0.38h, 0.22h);
+        }
         half weight = 1.h / (1.h + svgfLuma(light));
         color += light * weight;
         total += weight;
@@ -1932,7 +1959,7 @@ fragment half4 occlusion(ScreenPosition input [[stage_in]], constant Resolve &un
                       + depth.sample(texel, point, level(0)) * uniforms.inverse[2];
         float3 delta = sample.xyz / max(1.e-6f, sample.w) - position;
         float squared = max(1.e-6f, dot(delta, delta));
-        float weight = max(0.f, dot(normal, delta) * rsqrt(squared) - 0.08f) / (1.f + 2.f * squared);
+        float weight = max(0.f, dot(normal, delta) * rsqrt(squared) - 0.08f) / (1.f + 3.5f * squared);
         obscured += weight;
         taken += 1.f;
         if (quality >= 2) {
@@ -1941,7 +1968,11 @@ fragment half4 occlusion(ScreenPosition input [[stage_in]], constant Resolve &un
         }
     }
     half attenuation = half((1.f - smoothstep(64.f, 96.f, distance)) / taken);
-    return half4(max(0.16h, 1.h - half(obscured * uniforms.effects.w) * attenuation) + bounce * (0.54h * attenuation), clear.a);
+    // The closest occluders close off more sky. Their own color still
+    // reaches the receiver as diffuse fill, strongest on a bright surface.
+    half strength = half(uniforms.effects.w) * attenuation;
+    half shade = max(0.24h, 1.h - 1.52h * half(obscured) * strength);
+    return half4(shade + bounce * (0.83h * strength), clear.a);
 }
 
 // The nearness is the reciprocal depth. On a plane it is linear across the screen, so filtering keeps it exact.
@@ -1970,10 +2001,11 @@ inline half3 agxToneMap(float3 hdr, float exposure, float tone, float contrast, 
     float insetMix = saturate(t / 1.4f);
     float3x3 rest = float3x3(1.f) * (1.f - insetMix);
     float3 x = (rest + agxInset * insetMix) * max(hdr * exposure, 0.f);
-    x *= 1.f - 0.115f * min(t, 1.35f) * (x / (x + 0.055f));
+    x *= 1.f - 0.070f * min(t, 1.35f) * (x / (x + 0.055f));
     float shoulder = clamp(0.84f - 0.28f * min(t, 1.5f), 0.42f, 0.84f);
     float3 d = max(x - shoulder, 0.f);
-    float3 y = select(shoulder + (1.f - shoulder) * (d / (d + (1.f - shoulder) * 0.74f)), x, x <= shoulder);
+    // Unit slope at the knee, then roll off smoothly toward display white.
+    float3 y = x - d * (d / (d + (1.f - shoulder)));
     float3 outLin = saturate((rest + agxOutset * insetMix) * y);
     // The sRGB curve, blended into a plain power near black.
     float3 stops = log2(max(outLin, 1.e-7f));
@@ -1987,6 +2019,9 @@ inline half3 agxToneMap(float3 hdr, float exposure, float tone, float contrast, 
     half amount = half(0.34f * min(t, 1.5f)) * darkGuard + half(1.05f * (contrast - 1.f));
     half curve = (luma - 0.5h) * luma * (1.h - luma);
     half sat = half((1.f + 0.07f * min(t, 1.5f)) * saturation);
+    // Ease only the brightest chroma toward white. Leave the luminance
+    // curve intact so the fine edges of sun glints survive.
+    sat *= 1.h - 0.18h * half(min(t, 1.f)) * smoothstep(0.78h, 1.h, luma);
     return saturate(mix(half3(luma), color, sat) + amount * curve);
 }
 
@@ -2000,8 +2035,8 @@ kernel void tabulateTone(texture3d<half, access::write> table [[texture(0)]], co
     table.write(half4(agxToneMap(light, look.x, look.y, look.z, look.w), 1.h), index);
 }
 
-inline half3 toneMap(half3 light, texture3d<half> table) {
-    float3 stops = log2(1.f + toneScale * float3(light));
+inline half3 toneMap(half3 light, texture3d<half> table, float gain) {
+    float3 stops = log2(1.f + (toneScale * gain) * float3(light));
     return table.sample(smoothEdge, stops * (float(toneSize - 1) / (toneStops * float(toneSize))) + 0.5f / float(toneSize), level(0)).rgb;
 }
 
@@ -2067,8 +2102,25 @@ fragment Resolved resolve(ResolvePosition input [[stage_in]], constant Resolve &
     float2 outside = (float2(uint2(input.position.xy) & 1u) * 2.f - 1.f) * pixel;
     half3 horizontal = quad_shuffle_xor(center, 1);
     half3 vertical = quad_shuffle_xor(center, 2);
-    half3 outerX = scene.sample(texel, uv + float2(outside.x, 0)).rgb;
-    half3 outerY = scene.sample(texel, uv + float2(0, outside.y)).rgb;
+    half4 nextX = scene.sample(texel, uv + float2(outside.x, 0));
+    half4 nextY = scene.sample(texel, uv + float2(0, outside.y));
+    half3 outerX = nextX.rgb, outerY = nextY.rgb;
+    bool water = source.a == rippledWater;
+    bool waterInterior = quad_all(water) && nextX.a == rippledWater && nextY.a == rippledWater;
+    half3 sum = horizontal + outerX + vertical + outerY;
+    if (waterInterior) {
+        // A ripple can swing one ray between a leaf and open sky. Suppress
+        // that outlier before it sets the history bounds. Smooth gradients
+        // agree with the four-neighbor mean and keep their original shape.
+        half3 delta = sum * 0.25h - center;
+        half amount = saturate(brightest(abs(delta)) * 9.h - 36.h / 255.h);
+        // Fade around the ray cutoff using the flat surface Fresnel. The
+        // bottom stays sharp and a passing wave cannot toggle the filter.
+        float weight = waterFresnel(abs(normalize(input.origin.xyz).y));
+        float band = 0.35f * waterTraceThreshold;
+        amount *= half(smoothstep(waterTraceThreshold - band, waterTraceThreshold + band, weight));
+        center += delta * (amount * (2.h / 3.h));
+    }
     half3 low = min(center, min(min(horizontal, outerX), min(vertical, outerY)));
     half3 high = max(center, max(max(horizontal, outerX), max(vertical, outerY)));
     half3 resolved = center, sharpened = center;
@@ -2092,7 +2144,6 @@ fragment Resolved resolve(ResolvePosition input [[stage_in]], constant Resolve &
             }
         }
         half3 weight = -half(uniforms.effects.z) * sqrt(saturate(min(low, 1.h - high) / max(high, 0.001h)));
-        half3 sum = horizontal + outerX + vertical + outerY;
         sharpened = clamp((resolved + weight * sum) / (1.h + 4.h * weight), low, high);
         if (temporal) {
             half3 across = horizontal - outerX;
@@ -2155,12 +2206,12 @@ fragment Resolved resolve(ResolvePosition input [[stage_in]], constant Resolve &
         half4 scattering = fog.sample(smoothEdge, float3(input.fog.xy / input.fog.z, slice), level(0));
         radiance = radiance * scattering.a + scattering.rgb;
     }
-    half3 color = toneMap(radiance, tones);
+    half3 color = toneMap(radiance, tones, uniforms.color.x);
     if (customTexture) color = grade(color, lut);
     half2 dither = blueNoise.read(uint2(input.position.xy) & 127u).rg;
     color = saturate(color + (dither.x + dither.y - 1.h) * (0.5h / 255.h));
     Resolved result;
-    result.output = half4(color, temporal ? 1.h : source.a);
+    result.output = half4(color, temporal ? 1.h : (water ? veil : source.a));
     if (temporal) result.history = half4(resolved, half(log2(1.f + 8191.f * currentDepth) / 13.f));
     return result;
 }

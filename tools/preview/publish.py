@@ -9,7 +9,7 @@ from plans import FPS, SIZE, STAGES, write
 
 MASTER = "Nacre-Metal-1440p60.mp4"
 MOBILE = "Nacre-Metal-1080p60.mp4"
-EXCERPTS = {"comparison": "Nacre-Shader-Comparison", "mine": "Nacre-Dynamic-Light"}
+EXCERPTS = {"comparison": "Nacre-Shader-Comparison", "mine": "Nacre-Dynamic-Light", "revision": "Nacre-Before-After"}
 
 
 def probe(file):
@@ -18,19 +18,13 @@ def probe(file):
     ]
 
 
-def inspect(path, n):
-    v, a = probe(path)
-    assert (
-        v["codec_name"] == "h264"
-        and a["codec_name"] == "aac"
-        and a["channels"] == 2
-        and a["sample_rate"] == "48000"
-    )
+def check_video(path, v, n):
+    assert v["codec_name"] == "h264"
     assert v["avg_frame_rate"] == "60/1" and int(v["nb_frames"]) == n and v["pix_fmt"] == "yuv420p"
-    assert v["color_space"] == "bt709" and v["color_range"] == "tv"
+    assert v["color_space"] == v["color_primaries"] == v["color_transfer"] == "bt709"
+    assert v["color_range"] == "tv"
     assert (v["width"], v["height"]) == ((1920, 1080) if path.name == MOBILE else SIZE)
-    assert float(a["start_time"]) == float(v["start_time"]) == 0
-    assert float(v["duration"]) == n / FPS and abs(float(a["duration"]) - n / FPS) <= 0.001
+    assert float(v["start_time"]) == 0 and float(v["duration"]) == n / FPS
     pts = json.loads(
         sp.check_output(
             [
@@ -54,6 +48,13 @@ def inspect(path, n):
     with path.open("rb") as f:
         head = f.read(512)
         assert b"moov" in head and b"mdat" not in head
+
+
+def inspect(path, n):
+    v, a = probe(path)
+    check_video(path, v, n)
+    assert a["codec_name"] == "aac" and a["channels"] == 2 and a["sample_rate"] == "48000"
+    assert float(a["start_time"]) == 0 and abs(float(a["duration"]) - n / FPS) <= 0.001
     result = sp.run(
         [
             "ffmpeg",
@@ -233,9 +234,9 @@ def mux(work):
     assert hashes[0] == hashes[1]
 
 
-def excerpt(work, name, offset):
+def excerpt(work, name, offset, frames):
     output = work / "output" / EXCERPTS[name]
-    seconds = STAGES[name] / FPS
+    seconds = frames / FPS
     sp.run(
         [
             "ffmpeg",
@@ -279,7 +280,7 @@ def excerpt(work, name, offset):
             "-v",
             "error",
             "-ss",
-            "9.6" if name == "comparison" else "9.55",
+            {"comparison": "9.6", "mine": "9.55", "revision": "6.0"}[name],
             "-i",
             output.with_suffix(".mp4"),
             "-frames:v",
@@ -301,9 +302,12 @@ def export(work, results):
         files = {name: sum(STAGES.values()) for name in [MASTER, MOBILE]}
     offset = 0
     for key, frames in STAGES.items():
-        if key in EXCERPTS and (results or key == "mine"):
-            excerpt(work, key, offset / FPS)
-            files[EXCERPTS[key] + ".mp4"] = frames
+        clips = [key] if key in EXCERPTS and (results or key == "mine") else []
+        if key == "comparison" and (work / "takes/before").is_dir():
+            clips.append("revision")
+        for name in clips:
+            excerpt(work, name, offset / FPS, frames)
+            files[EXCERPTS[name] + ".mp4"] = frames
         offset += frames
     checks = {name: inspect(work / "output" / name, frames) for name, frames in files.items()}
     write(work / "edit/validation.json", checks)

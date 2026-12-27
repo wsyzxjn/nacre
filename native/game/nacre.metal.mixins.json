@@ -4,6 +4,6 @@
   "compatibilityLevel": "JAVA_25",
   "client": ["Libraries", "Host", "IndirectLayout", "Upload", "Unload", "Terrain", "Visibility", "WaterFog", "WorldPass",
              "BlockMaterialMixin", "FluidMaterialMixin", "MovingBlockMixin", "LightExtraction", "EntityGeometry", "ItemGlow",
-             "DistantChunkHook", "DistantBlockHook"],
+             "DistantChunkHook", "DistantBlockHook", "RainColumns"],
   "injectors": {"defaultRequire": 1}
 }

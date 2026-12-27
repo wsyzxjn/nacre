@@ -138,7 +138,9 @@ final class LightVolume {
         if (state.getLightEmission() > 0) return cell(emissionColor(state, level, position), emitterType(state));
         if (block instanceof BeaconBeamBlock glass) return cell(glass.getColor(), 2);
         if (state.isSolidRender() || state.getLightDampening() >= 15) return cell(0, 1);
-        if (state.getFluidState().is(Fluids.WATER)) return cell(0x8ecff0, 3);
+        // Water absorption is biome driven. Use the otherwise unused red
+        // channel to distinguish open water from immersed vegetation/posts.
+        if (state.getFluidState().is(Fluids.WATER)) return cell(block == Blocks.WATER ? 0 : 0xff0000, 3);
         if (state.is(BlockTags.LEAVES)) return cell(0x8ab565, 4);
         return cell(sealedFaces(state) << 16, 0);
     }

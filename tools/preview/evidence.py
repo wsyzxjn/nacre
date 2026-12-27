@@ -2,12 +2,13 @@
 
 import csv
 import io
+import math
 import re
 import subprocess as sp
 import zipfile
 
 import numpy as np
-from plans import BEND, FPS, GROVE_OUT, HERE, SHADERS, SIZE, VIEWS, read, write
+from plans import BEND, FPS, GROVE_OUT, HERE, SHADERS, SIZE, VIEWS, WIPE_HALF_PERIOD, WIPE_TRAVEL, read, write
 
 
 def rgb_png(path, index):
@@ -68,12 +69,15 @@ def rgb_png(path, index):
     return encoded
 
 
-def panels(work):
+def panel_samples(work, clip, regions, *, crops=None, zoom=1, bottom=855, sources=None):
     """Check encoded panels against their own source frames and both adjacent frames."""
     hits = []
-    for k, scene in enumerate(VIEWS["scenes"]):
-        name = scene["id"]
+    if crops is None:
+        crops = {s["id"]: (0, 0) for s in VIEWS["scenes"]}
+    for k, (name, (left, top)) in enumerate(crops.items()):
+        suffix, start = (sources or {}).get(name, ("", 0))
         for frame in [76, 103, 133, 157]:
+            time = 4 * k + frame / FPS
             out = sp.check_output(
                 [
                     "ffmpeg",
@@ -82,9 +86,9 @@ def panels(work):
                     "-threads",
                     "4",
                     "-ss",
-                    f"{(240 * k + frame) / 60:.8f}",
+                    f"{time:.8f}",
                     "-i",
-                    work / "edit/comparison.mp4",
+                    work / "edit" / f"{clip}.mp4",
                     "-vf",
                     "scale=in_color_matrix=bt709,format=rgb24",
                     "-f",
@@ -95,30 +99,50 @@ def panels(work):
                 ]
             )
             rgb = np.frombuffer(out, "u1").reshape((1440, 2560, 3))
-            for col, shader in enumerate(SHADERS):
+            bands = regions(time) if callable(regions) else regions
+            for shader, x, source_x, width in bands:
+                take = work / "takes" / (shader + suffix)
                 raw = np.memmap(
-                    work / "takes" / shader / (name + ".rgba"),
+                    take / (name + ".rgba"),
                     dtype="u1",
                     mode="r",
-                    shape=(int((work / "takes" / shader / (name + ".done")).read_text()), 1440, 2560, 4),
+                    shape=(int((take / (name + ".done")).read_text()), 1440, 2560, 4),
                 )
-                # Exclude the typography and two-pixel separators.
-                sample = rgb[64:855:3, 854 * col + 8 : 854 * col + 844 : 3, :].astype("f")
+                # Exclude the typography and separators.
+                sample = rgb[64:bottom:3, x : x + width : 3, :].astype("f")
+                rows = top + np.arange(64, bottom, 3) // zoom
+                cols = left + (source_x + np.arange(0, width, 3)) // zoom
                 error = []
                 for i in (frame - 1, frame, frame + 1):
-                    original = raw[i, ::-1][64:855:3, 862:1698:3, :3]
+                    original = raw[start + i, ::-1][rows[:, None], cols, :3]
                     error.append(float(np.abs(sample - original).mean()))
                 hits.append(
                     {
-                        "shader": shader,
+                        "clip": clip,
+                        "shader": shader + suffix,
                         "scene": name,
-                        "frame": frame,
+                        "frame": start + frame,
+                        "region": [x, 64, x + width, bottom],
                         "meanAbsRGB": error[1],
                         "previous": error[0],
                         "following": error[2],
                         "matched": error[1] == min(error),
                     }
                 )
+    return hits
+
+
+def wipe_regions(time):
+    # Checking just the outer strips can compare almost static sky. Use all
+    # visible scenery on each side, leaving a margin for the antialiased seam.
+    split = round(SIZE[0] * (0.5 + WIPE_TRAVEL * math.sin(math.pi * time / WIPE_HALF_PERIOD)))
+    return [("before", 8, 8, split - 16), ("nacre", split + 8, split + 8, SIZE[0] - split - 16)]
+
+
+def panels(work):
+    hits = panel_samples(work, "comparison", [(key, 854 * i + 8, 862, 836) for i, key in enumerate(SHADERS)])
+    if (work / "takes/before").is_dir():
+        hits += panel_samples(work, "revision", wipe_regions, bottom=SIZE[1] - 168)
     write(work / "edit/alignment.json", hits)
     assert all(row["matched"] for row in hits), "Check comparison synchronization"
     print(len(hits), "panel samples matched", flush=True)
@@ -155,6 +179,12 @@ frames 含每组每段第 2 秒的全幅无损原图，逐通道核过 RGB。ali
 各 bench 目录含原始报告、帧时与全屏窗口采样。展示镜头使用额外美术设置，不参加跑分。
 
 """
+    if (takes / "before").is_dir():
+        for scene in VIEWS["scenes"]:
+            name = scene["id"]
+            z.writestr(f"frames/{name}/before.png", rgb_png(takes / f"before/{name}.rgba", 2 * FPS),
+                       compress_type=zipfile.ZIP_STORED)
+        note += "Nacre-Before-After.mp4 左侧为传入的旧包，右侧为本轮构建。两侧的机位、日照和着色时钟相同。两个包的 SHA-256 见 build.json。旧包只用于画面对照。\n\n"
     summary = io.StringIO()
     writer = csv.writer(summary)
     writer.writerow(["shader", "run", "scene", "frames", "seconds", "rendered_fps", "one_percent_low_fps"])

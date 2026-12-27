@@ -351,8 +351,10 @@ def run_client(out, args, bench):
             stop(p)
             stop(watch)
             if bench and front.isdigit():
+                # A terminated app is a truthy JXA proxy for Objective-C nil.
                 desktop(
-                    f"var app=$.NSRunningApplication.runningApplicationWithProcessIdentifier({front}); if(app) app.activateWithOptions(3);"
+                    f"var app=$.NSRunningApplication.runningApplicationWithProcessIdentifier({front}); "
+                    "if (ObjC.unwrap(app)) app.activateWithOptions(3);"
                 )
     return p.returncode
 

@@ -1,6 +1,7 @@
 package dev.nacre;
 
 import net.minecraft.tags.BlockTags;
+import net.minecraft.world.level.block.BaseRailBlock;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.sounds.BlockSoundSets;
 import net.minecraft.world.level.block.state.BlockState;
@@ -23,6 +24,8 @@ public final class TerrainMaterial {
     public static final int POROUS = 13 << 3;
     public static final int OBSIDIAN = 14 << 3;
     public static final int WATER_INNER = 15 << 3;
+    public static final int RAIL = 16 << 3;
+    public static final int GRAVEL = 17 << 3;
     public static final int MASK = 31 << 3;
 
     public static int block(BlockState state) {
@@ -37,6 +40,8 @@ public final class TerrainMaterial {
                     == DoubleBlockHalf.UPPER ? GRASS_TOP : GRASS;
         if (state.getLightEmission() > 0) return EMISSIVE;
         if (block == Blocks.OBSIDIAN) return OBSIDIAN;
+        if (block instanceof BaseRailBlock) return RAIL;
+        if (block == Blocks.GRAVEL || block == Blocks.SUSPICIOUS_GRAVEL) return GRAVEL;
         var sound = state.getSounds().orElse(null);
         if (sound == BlockSoundSets.METAL || sound == BlockSoundSets.IRON || sound == BlockSoundSets.COPPER
                 || sound == BlockSoundSets.COPPER_GRATE || sound == BlockSoundSets.NETHERITE_BLOCK) return METAL;

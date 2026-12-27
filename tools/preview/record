@@ -15,7 +15,7 @@ from pathlib import Path
 
 sys.dont_write_bytecode = True
 import capture
-from plans import PROJECT, SIZE, prepare, write
+from plans import PROJECT, SIZE, comparison, prepare, write
 
 
 def main():
@@ -29,8 +29,18 @@ def main():
     parser.add_argument(
         "--check", action="store_true", help="check inputs and build tools without launching Minecraft"
     )
-    parser.add_argument(
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
         "--cave-only", action="store_true", help="shoot only the 20 s first-person railway sequence"
+    )
+    modes.add_argument(
+        "--before", type=Path, metavar="JAR", help="also capture a previous Nacre build for a 12 s wipe comparison"
+    )
+    modes.add_argument(
+        "--water-only", type=Path, metavar="JAR", help="compare water reflections with a previous build at 2x zoom"
+    )
+    modes.add_argument(
+        "--lighting-only", type=Path, metavar="JAR", help="compare daylight, materials, water and weather at native scale"
     )
     parser.add_argument(
         "--keep-raw", action="store_true", help="retain the per-frame RGBA reads after verification"
@@ -48,7 +58,23 @@ def main():
     takes = work / "takes"
     for folder in [takes, work / "edit", work / "output"]:
         folder.mkdir()
-    jobs = prepare(takes, args.cave_only)
+    if args.water_only or args.lighting_only:
+        if args.water_only:
+            import water as review
+        else:
+            import lighting as review
+
+        jobs = review.prepare(takes)
+    else:
+        jobs = prepare(takes, args.cave_only)
+    before = None
+    previous = args.before or args.water_only or args.lighting_only
+    if previous:
+        # Snapshot first. The supplied file may itself be in build/libs.
+        before = Path(shutil.copy2(previous.expanduser(), work / "before.jar"))
+    if args.before:
+        comparison(takes / "before", "nacre")
+        jobs.insert(jobs.index("nacre"), "before")
     count = sum(len(p.read_text().splitlines()) - 1 for p in takes.glob("*/*.path"))
     required = count * SIZE[0] * SIZE[1] * 4 + 5_000_000_000
     print(
@@ -65,6 +91,8 @@ def main():
         "jobs": jobs,
         "frames": count,
     }
+    if before:
+        manifest["before"] = {"jar": previous.name, "sha256": capture.sha(before)}
     write(work / "build.json", manifest)
     print(local.name, manifest["sha256"], flush=True)
     if args.check:
@@ -76,16 +104,24 @@ def main():
     for index, job in enumerate(jobs, 1):
         print(f"[{index}/{len(jobs)}] {job}", flush=True)
         out = takes / job
-        capture.shoot(out, inputs, local, cp)
+        capture.shoot(out, inputs, before if job in ("before", "before-mine") else local, cp)
         checks.verify(out)
     if capture.config_hashes() != baseline or capture.sources(inputs) != pins:
         raise RuntimeError("Configuration or input kit changed during filming")
-    results = checks.collect(work, args.cave_only)
-    import edit
-    import publish
+    if args.water_only or args.lighting_only:
+        review.export(work)
+    else:
+        results = checks.collect(work, args.cave_only)
+        import edit
+        import publish
 
-    edit.compose(work, inputs, results)
-    publish.export(work, results)
+        edit.compose(work, inputs, results)
+        publish.export(work, results)
+    deliver(work, studio, args.keep_raw)
+
+
+def deliver(work, studio, keep_raw):
+    """Copy the verified outputs before releasing the source frames."""
     destination = studio / "exports" / work.name
     destination.parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(work / "output", destination)
@@ -93,8 +129,8 @@ def main():
         if capture.sha(src) != capture.sha(destination / src.name):
             raise OSError(f"Export copy failed for {src.name}")
     print("Export verified:", destination, flush=True)
-    if not args.keep_raw:
-        for raw in takes.glob("*/*.rgba"):
+    if not keep_raw:
+        for raw in (work / "takes").glob("*/*.rgba"):
             raw.unlink()
 
 

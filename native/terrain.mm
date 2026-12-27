@@ -103,7 +103,8 @@ static_assert(sizeof(Lighting) == 512);
 // Far land only has the normals of packNormal. This is what dayExposure and moonExposure in the shader make of them
 // under an open sky.
 struct FaceLight {
-    simd_half4 day[64] = {}, moon[64] = {};
+    simd_half2 day[64] = {};
+    simd_half4 moon[64] = {};
 
     explicit FaceLight(const Lighting &light) {
         for (uint face = 0; face < 64; ++face) {
@@ -112,10 +113,8 @@ struct FaceLight {
             auto normal = step / std::sqrt(std::max(simd_length_squared(step), 1.f));
             float angle = simd_dot(normal, light.sun.xyz);
             auto share = [&](float cosine) { return face & 32u ? 0.5f + 0.5f * std::abs(cosine) : std::max(0.f, cosine); };
-            auto sky = simd_mix(simd_float3{0.63f, 0.59f, 0.55f}, simd_float3{0.61f, 0.714f, 0.88f}, simd_float3(normal.y * 0.5f + 0.5f));
-            auto lit = sky * light.look.lighting.y + light.sunlight.xyz * (0.79f * share(angle));
             auto moonlit = simd_float3{0.78f, 0.86f, 1.02f} + light.moonlight.xyz * (1.28f * share(-angle));
-            day[face] = simd_make_half4(simd_half(lit), 0);
+            day[face] = simd_half(simd_float2{normal.y, share(angle)});
             moon[face] = simd_make_half4(simd_half(moonlit), 0);
         }
     }
@@ -789,6 +788,7 @@ struct Renderer {
         if (features & interactiveWater) {
             constants<MTLRenderStageFragment>(motion, 11);
             bindTexture(encoder, field.roof, 13);
+            bindTexture(encoder, field.cells ?: volume, 12);
         }
         if (panorama) bindTexture(encoder, panorama, 6);
         if (!scene.world) return layer(encoder, view, 2, pass.raster);

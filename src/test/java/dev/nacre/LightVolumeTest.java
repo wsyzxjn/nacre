@@ -1,6 +1,8 @@
 package dev.nacre;
 
+import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.ByteOrder;
 import java.util.HashSet;
 import java.util.Map;
@@ -8,6 +10,7 @@ import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.util.LightCoordsUtil;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.EmptyBlockGetter;
@@ -19,6 +22,50 @@ import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
 class LightVolumeTest {
+    @Test void rainLeansButLandingPositionsLightAndSnowAreUnchanged() {
+        var format = DefaultVertexFormat.PARTICLE;
+        int stride = format.getVertexSize();
+        int position = format.getElement("Position").offset();
+        int color = format.getElement("Color").offset();
+        int light = format.getElement("UV2").offset();
+        var mesh = ByteBuffer.allocateDirect(16 * stride).order(ByteOrder.nativeOrder());
+        for (int i = 0; i < 16; ++i) {
+            int base = i * stride;
+            mesh.putFloat(base + position, i / 4 == 2 ? 9f : 2f);
+            mesh.putFloat(base + position + 4, i % 4 < 2 ? -2f : 5f);
+            mesh.putInt(base + color, -1);
+            mesh.putInt(base + light, i / 4 == 1 ? 0 : LightCoordsUtil.FULL_SKY);
+        }
+        SceneMotion.shapeRain(mesh, 3, 10f, 1f);
+        assertEquals(2f, mesh.getFloat(position));
+        assertTrue(mesh.getFloat(2 * stride + position) < 2f);
+        int opacity = Byte.toUnsignedInt(mesh.get(color + 3));
+        assertTrue(opacity > Byte.toUnsignedInt(mesh.get(4 * stride + color + 3)));
+        assertTrue(opacity > Byte.toUnsignedInt(mesh.get(8 * stride + color + 3)));
+        assertEquals(LightCoordsUtil.FULL_SKY, mesh.getInt(light));
+        assertEquals(-1, mesh.getInt(14 * stride + color));
+        assertEquals(2f, mesh.getFloat(14 * stride + position));
+    }
+
+    @Test void wetGroundBuildsUpThenDriesWithoutOvershoot() {
+        float damp = SceneMotion.moisture(0f, 1f, 50f, 0.8f, 0.6f);
+        assertEquals(0.5f, damp);
+        assertEquals(1f, SceneMotion.moisture(damp, 1f, 400f, 0.8f, 0.6f));
+        float humid = SceneMotion.moisture(1f, 0f, 180f, 0.4f, 0.9f);
+        float arid = SceneMotion.moisture(1f, 0f, 180f, 1.7f, 0.1f);
+        assertTrue(humid > arid && humid < 1f && arid > 0f);
+        assertEquals(humid, SceneMotion.moisture(humid, 0f, 0f, 0.4f, 0.9f));
+        assertEquals(0f, SceneMotion.moisture(humid, 0f, 2000f, 0.4f, 0.9f));
+    }
+
+    @Test void localMaterialTagsDistinguishRailAndBallast() {
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+        assertEquals(TerrainMaterial.RAIL, TerrainMaterial.block(Blocks.RAIL.defaultBlockState()));
+        assertEquals(TerrainMaterial.GRAVEL, TerrainMaterial.block(Blocks.GRAVEL.defaultBlockState()));
+        assertEquals(TerrainMaterial.WOOD, TerrainMaterial.block(Blocks.OAK_PLANKS.defaultBlockState()));
+    }
+
     @Test void portableAndPlacedEmittersShareStrengthAndColor() {
         SharedConstants.tryDetectVersion();
         Bootstrap.bootStrap();
